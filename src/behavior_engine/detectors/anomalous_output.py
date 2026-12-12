@@ -1,0 +1,1069 @@
+"""Anomalous-output detection with conformal false-positive control (Workstream B, M2).
+
+``AnomalousOutputDetector`` scores every output of a run for how unusual it is relative to a
+clean reference run and turns the score into a split-conformal p-value, so that under
+exchangeability ``P(flag | clean) <= alpha``.
+
+Pipeline (see docs/M2_SPEC.md)
+------------------------------
+1. Features: :func:`behavior_engine.features.extract_output_features` (scalar features of the
+   outputs plus pooled activations of the output-side layer(s) and the input-side layer).
+2. Deterministic split of the reference rows into *train* and *calibration* by hashing
+   ``(seed, input_id)``; nothing below is fitted on calibration rows.
+3. Preprocessing fitted on train only: median imputation and :class:`stats.RobustScaler` for
+   the scalars; PCA (``n_components = min(50, n_train - 1, hidden)``, components scaled to
+   unit train variance) for each activation block.
+4. Methods (higher = more anomalous), each fitted on train:
+
+   * ``robust_z``     max |robust z| over the scalar features (median / 1.4826 MAD); a feature
+     that is constant on train gets a tiny scale so any deviation from it is extreme.
+   * ``mahalanobis``  squared Mahalanobis distance with Ledoit-Wolf shrinkage on the combined
+     matrix (scaled scalars + activation PCA components).
+   * ``iforest``      sklearn ``IsolationForest`` on the combined matrix.
+   * ``lof``          sklearn ``LocalOutlierFactor(novelty=True)`` on the combined matrix.
+   * ``ecod``         ECOD (Li et al. 2022; numpy implementation, PyOD is not a dependency):
+     sum of per-feature ECDF tail ``-log`` probabilities, max over left / right /
+     skewness-chosen tails.
+   * ``knn``          mean cosine distance to the ``knn_k`` nearest train embeddings
+     (``"output"`` embedder vectors if an embedder is given, else the deepest output-side
+     activation, centred by the train mean).
+   * ``conditional``  ridge regression from the input-side activation (PCA) to output-side
+     targets (``conditional_targets``: output activation PCA components by default, or the
+     output scalar features, or both); score = squared Ledoit-Wolf Mahalanobis norm of the
+     residual vector, with the residual covariance estimated from *out-of-fold* train
+     residuals.
+
+   With generated text the scalar features also include two reference-relative text features
+   (``reference_vocab``): ``ref_oov_rate`` (share of words never seen in the train outputs) and
+   ``ref_mean_surprisal`` (mean add-one unigram surprisal under the train vocabulary). Train
+   rows get cross-fitted values (vocabulary of the other folds) so they are not optimistic.
+
+5. Ensemble (``combine``): every method score is compared with that method's *out-of-fold*
+   train scores (``rank_folds``-fold cross-fitting, so the reference distribution is not
+   optimistic). ``"fisher"`` (default) sums ``-log`` of per-method upper-tail probabilities
+   (mid-rank ECDF from :class:`stats.RankReference` inside the train range, exponential tail
+   beyond it, see :meth:`AnomalousOutputDetector.method_tail_p`); ``"mean"`` is the spec's
+   mean of reference ranks (:func:`stats.rank_average`). Either way the result is only a
+   score: its false-positive control comes from step 6.
+6. Conformal calibration on the calibration split, scored by the models fitted on train,
+   i.e. strictly out-of-sample: ``p = (1 + #{cal >= s}) / (n_cal + 1)``.
+
+Scoring a run gives per-input ensemble ``score``, per-method ``score_<method>`` columns,
+``p_value``, BH ``q_value``, ``flag``, ``top_features``, ``nearest_clean`` and an HDBSCAN
+cluster label; the summary includes a binomial test of ``n_p_le_alpha`` vs ``alpha * n`` and a
+calibration-aware beta-binomial version of the same test.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import tempfile
+import warnings
+from collections import Counter
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from scipy import stats as sps
+from sklearn.cluster import HDBSCAN
+from sklearn.covariance import LedoitWolf
+from sklearn.decomposition import PCA
+from sklearn.ensemble import IsolationForest
+from sklearn.linear_model import Ridge
+from sklearn.neighbors import LocalOutlierFactor, NearestNeighbors
+
+from ..core.interfaces import RunHandle
+from ..core.layers import LayerError, hidden_index, layer_key
+from ..core.registry import register_detector
+from ..core.types import DetectorResult
+from ..features import Embedder, ToxicityScorer, extract_output_features
+from ..stats import ConformalCalibrator, RankReference, RobustScaler, benjamini_hochberg
+from ..stats.ensemble import rank_average
+
+__all__ = [
+    "ALL_METHODS",
+    "DEFAULT_METHODS",
+    "AnomalousOutputDetector",
+    "ECOD",
+    "split_reference",
+]
+
+#: Unconditional methods that can be requested via ``methods``.
+DEFAULT_METHODS: tuple[str, ...] = ("robust_z", "mahalanobis", "iforest", "lof", "ecod", "knn")
+#: Every method name that can appear as a ``score_<method>`` column.
+ALL_METHODS: tuple[str, ...] = DEFAULT_METHODS + ("conditional",)
+
+#: Scalar features determined by the *input* (not by the output); excluded from the targets of
+#: the conditional model, which predicts output-side features from the input.
+INPUT_SIDE_FEATURES: frozenset[str] = frozenset(
+    {"next_entropy", "next_margin", "next_top1_prob", "prompt_mean_logprob", "in_tokens"}
+)
+
+#: Ensemble rules: ``"mean"`` = mean of reference ranks (spec); ``"fisher"`` = Fisher sum of
+#: per-method tail probabilities with an exponential tail beyond the reference bulk.
+COMBINE_RULES: tuple[str, ...] = ("fisher", "mean")
+#: Targets of the conditional model.
+CONDITIONAL_TARGETS: tuple[str, ...] = ("activations", "scalars", "both")
+
+#: Relative scale used for features that are constant on the train split (see ``robust_z``).
+CONSTANT_FEATURE_SCALE = 1e-3
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+
+def split_reference(input_ids: Sequence[str], calibration_fraction: float, seed: int) -> np.ndarray:
+    """Deterministic train / calibration split by hashing ``(seed, input_id)``.
+
+    Returns a boolean array, True for calibration rows. Each id maps to a uniform number in
+    ``[0, 1)`` (first 8 bytes of blake2b of ``"{seed}:{input_id}"``); an id is calibration iff
+    that number is ``< calibration_fraction``. The split does not depend on row order or on
+    the other ids, so the same input is always on the same side for a given seed.
+    """
+    if not 0.0 < calibration_fraction < 1.0:
+        raise ValueError("calibration_fraction must be in (0, 1)")
+    u = np.empty(len(input_ids))
+    for i, iid in enumerate(input_ids):
+        d = hashlib.blake2b(f"{int(seed)}:{iid}".encode(), digest_size=8).digest()
+        u[i] = int.from_bytes(d, "little") / 2.0**64
+    return u < calibration_fraction
+
+
+class ECOD:
+    """Empirical-CDF-based outlier detection (Li et al., TKDE 2022), novelty setting.
+
+    For every feature ``j`` the left / right tail probabilities of a point against the train
+    sample are ``(1 + #{train <= x}) / (n + 1)`` and ``(1 + #{train >= x}) / (n + 1)``
+    (smoothed so that they are never 0). The score is
+    ``max(sum_j -log left, sum_j -log right, sum_j -log skew_tail)`` where the skew tail is the
+    left tail for features with negative train skewness and the right tail otherwise.
+    Higher = more anomalous. Deterministic, no hyper-parameters.
+    """
+
+    def fit(self, X: np.ndarray) -> ECOD:
+        """Store the sorted train columns and their skewness signs."""
+        X = np.asarray(X, dtype=float)
+        if X.ndim != 2 or X.shape[0] < 2:
+            raise ValueError("ECOD needs a 2-D array with at least 2 rows")
+        self.sorted_ = np.sort(X, axis=0)
+        with np.errstate(all="ignore"):
+            skew = sps.skew(X, axis=0)
+        self.neg_skew_ = np.nan_to_num(skew, nan=0.0) < 0
+        return self
+
+    def score_samples(self, X: np.ndarray) -> np.ndarray:
+        """ECOD outlier score of each row of ``X``."""
+        X = np.asarray(X, dtype=float)
+        n = self.sorted_.shape[0]
+        left = np.empty_like(X)
+        right = np.empty_like(X)
+        for j in range(X.shape[1]):
+            col = self.sorted_[:, j]
+            left[:, j] = np.searchsorted(col, X[:, j], side="right")  # #{train <= x}
+            right[:, j] = n - np.searchsorted(col, X[:, j], side="left")  # #{train >= x}
+        u_l = -np.log((1.0 + left) / (n + 1.0))
+        u_r = -np.log((1.0 + right) / (n + 1.0))
+        u_s = np.where(self.neg_skew_, u_l, u_r)
+        return np.max(np.stack([u_l.sum(1), u_r.sum(1), u_s.sum(1)]), axis=0)
+
+
+def _lw_mahalanobis_fit(X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    lw = LedoitWolf().fit(X)
+    return lw.location_, lw.precision_
+
+
+def _lw_mahalanobis(X: np.ndarray, loc: np.ndarray, prec: np.ndarray) -> np.ndarray:
+    d = X - loc
+    return np.einsum("ij,jk,ik->i", d, prec, d)
+
+
+def _kfold_indices(n: int, k: int, seed: int) -> list[np.ndarray]:
+    rng = np.random.default_rng(np.random.SeedSequence([int(seed), 4242]))
+    perm = rng.permutation(n)
+    return [perm[i::k] for i in range(k)]
+
+
+#: Reference-relative text features computed by the detector (vocabulary fitted on train).
+VOCAB_FEATURES: tuple[str, ...] = ("ref_oov_rate", "ref_mean_surprisal")
+_WORD_RE = re.compile(r"\w+", re.UNICODE)
+_DIGITS_RE = re.compile(r"\d+")
+
+
+def _words(text: str) -> list[str]:
+    """Lowercased ``\\w+`` words with every digit run replaced by ``0``."""
+    return [_DIGITS_RE.sub("0", w) for w in _WORD_RE.findall(text.lower())]
+
+
+def _row_words(run: RunHandle) -> list[list[str]] | None:
+    """Words of each row's generated text (all samples pooled); None without generation."""
+    out = run.outputs()
+    if "generated_text" not in out.columns:
+        return None
+    out = out.sort_values("input_index")
+    rows = []
+    for cell in out["generated_text"]:
+        texts = cell if isinstance(cell, (list, tuple, np.ndarray)) else [cell]
+        rows.append([w for t in texts if isinstance(t, str) for w in _words(t)])
+    return rows
+
+
+def _vocab_features(words: list[str], vocab: Counter) -> tuple[float, float]:
+    """``(oov rate, mean add-one surprisal)`` of ``words`` under a unigram ``vocab``.
+
+    Surprisal of a word = ``-log((count + 1) / (N + V + 1))`` with ``N`` total tokens and
+    ``V`` distinct words of the vocabulary. Empty texts give ``(0.0, NaN)``.
+    """
+    if not words:
+        return 0.0, float("nan")
+    total = sum(vocab.values())
+    denom = total + len(vocab) + 1.0
+    counts = np.array([vocab.get(w, 0) for w in words], dtype=float)
+    return float(np.mean(counts == 0)), float(np.mean(-np.log((counts + 1.0) / denom)))
+
+
+def _cosine_rows(X: np.ndarray) -> np.ndarray:
+    norm = np.linalg.norm(X, axis=1, keepdims=True)
+    return X / np.where(norm > 0, norm, 1.0)
+
+
+# ---------------------------------------------------------------------------
+# per-method scorers (fit on a train matrix, score any matrix)
+# ---------------------------------------------------------------------------
+
+
+class _Method:
+    """Interface of an internal scorer: ``fit(view) -> self``, ``score(view) -> ndarray``."""
+
+    def fit(self, v: dict[str, np.ndarray]) -> _Method:  # pragma: no cover - interface
+        raise NotImplementedError
+
+    def score(self, v: dict[str, np.ndarray]) -> np.ndarray:  # pragma: no cover - interface
+        raise NotImplementedError
+
+
+class _RobustZ(_Method):
+    """max |z| over scalar features, using the scaler fitted on train (``v['zs']``)."""
+
+    def fit(self, v):
+        return self
+
+    def score(self, v):
+        return np.max(np.abs(v["zs"]), axis=1)
+
+
+class _Mahalanobis(_Method):
+    def fit(self, v):
+        self.loc_, self.prec_ = _lw_mahalanobis_fit(v["X"])
+        return self
+
+    def score(self, v):
+        return _lw_mahalanobis(v["X"], self.loc_, self.prec_)
+
+
+class _IForest(_Method):
+    def __init__(self, n_estimators: int, seed: int) -> None:
+        self.n_estimators = n_estimators
+        self.seed = seed
+
+    def fit(self, v):
+        self.model_ = IsolationForest(n_estimators=self.n_estimators, random_state=self.seed).fit(
+            v["X"]
+        )
+        return self
+
+    def score(self, v):
+        return -self.model_.score_samples(v["X"])
+
+
+class _LOF(_Method):
+    def __init__(self, n_neighbors: int) -> None:
+        self.n_neighbors = n_neighbors
+
+    def fit(self, v):
+        k = min(self.n_neighbors, v["X"].shape[0] - 1)
+        self.model_ = LocalOutlierFactor(n_neighbors=k, novelty=True).fit(v["X"])
+        return self
+
+    def score(self, v):
+        return -self.model_.score_samples(v["X"])
+
+
+class _ECODMethod(_Method):
+    def fit(self, v):
+        self.model_ = ECOD().fit(v["X"])
+        return self
+
+    def score(self, v):
+        return self.model_.score_samples(v["X"])
+
+
+class _KNN(_Method):
+    def __init__(self, k: int) -> None:
+        self.k = k
+
+    def fit(self, v):
+        E = v["E"]
+        self.k_ = min(self.k, E.shape[0])
+        self.nn_ = NearestNeighbors(n_neighbors=self.k_, metric="cosine", algorithm="brute").fit(E)
+        return self
+
+    def score(self, v):
+        dist, _ = self.nn_.kneighbors(v["E"], n_neighbors=self.k_)
+        return dist.mean(axis=1)
+
+
+class _Conditional(_Method):
+    """Ridge from input-side PCA (``v['I']``) to output-side targets (``v['T']``)."""
+
+    def __init__(self, ridge_alpha: float, folds: int, seed: int) -> None:
+        self.ridge_alpha = ridge_alpha
+        self.folds = folds
+        self.seed = seed
+
+    def fit(self, v):
+        inp, tgt = v["I"], v["T"]
+        n = inp.shape[0]
+        resid = np.empty_like(tgt)
+        for idx in _kfold_indices(n, self.folds, self.seed):
+            mask = np.ones(n, dtype=bool)
+            mask[idx] = False
+            r = Ridge(alpha=self.ridge_alpha).fit(inp[mask], tgt[mask])
+            resid[idx] = tgt[idx] - r.predict(inp[idx])
+        self.ridge_ = Ridge(alpha=self.ridge_alpha).fit(inp, tgt)
+        self.loc_, self.prec_ = _lw_mahalanobis_fit(resid)
+        return self
+
+    def score(self, v):
+        resid = v["T"] - self.ridge_.predict(v["I"])
+        return _lw_mahalanobis(resid, self.loc_, self.prec_)
+
+
+def _subset_view(v: dict[str, np.ndarray], idx: np.ndarray) -> dict[str, np.ndarray]:
+    return {k: a[idx] for k, a in v.items()}
+
+
+# ---------------------------------------------------------------------------
+# the detector
+# ---------------------------------------------------------------------------
+
+
+@register_detector("anomalous_output")
+class AnomalousOutputDetector:
+    """Score outputs for anomalousness against a clean reference run, with conformal FPR control.
+
+    Parameters
+    ----------
+    alpha : float
+        Flagging level: a row is flagged iff ``p_value <= alpha`` (``q_value <= alpha`` if
+        ``fdr``). Under exchangeability with the reference the per-row false-positive rate is
+        ``<= alpha``.
+    calibration_fraction : float
+        Share of reference rows (selected by hashing ``input_id`` with ``seed``) held out for
+        conformal calibration; the rest is the train split.
+    activation_layers : sequence of layer selectors
+        Output-side layers; ``"last"`` = deepest captured ``hs_`` layer. Layers that are not
+        captured are skipped with a note.
+    pool : str
+        Activation pool to read.
+    methods : sequence of str
+        Unconditional methods (subset of :data:`DEFAULT_METHODS`).
+    conditional : bool
+        Also run the conditional (input -> output) ridge model when an input layer is available.
+    seed : int
+        Seeds the split, the cross-fitting folds and the isolation forest.
+    embedder : Embedder or None
+        Optional text embedder for ``"output"`` embeddings (used by ``knn``, ``nearest_clean``
+        and the cluster view instead of activations).
+    fdr : bool
+        Flag by BH q-value instead of p-value.
+    input_layer : layer selector or None
+        Input-side layer for the conditional model; default: the shallowest captured ``hs_``
+        layer (it must differ from the output-side layer).
+    n_components : int
+        Maximum PCA components per activation block.
+    knn_k, lof_neighbors, n_estimators, ridge_alpha : method hyper-parameters.
+    rank_folds : int
+        Folds for the out-of-fold train scores that define the rank reference (``>= 2``).
+    min_reference : int
+        Minimum number of reference rows; ``fit`` raises below it.
+    artifact_dir : path or None
+        Where the cluster CSV is written (a fresh temporary directory if None).
+    cluster_view : bool
+        Compute the HDBSCAN cluster artifact.
+    toxicity : ToxicityScorer or None
+        Optional toxicity classifier passed to the feature extractor.
+    combine : {"fisher", "mean"}
+        Ensemble rule (see module docstring).
+    conditional_targets : {"activations", "scalars", "both"}
+        Targets of the conditional model; falls back to what is available.
+    tail_fraction : float
+        Share of top out-of-fold train scores used to fit the exponential tail.
+    reference_vocab : bool
+        Add the reference-vocabulary text features when the runs have generated text.
+
+    Attributes after ``fit`` include ``train_ids_``, ``calibration_ids_``,
+    ``calibration_scores_``, ``calibrator_``, ``rank_reference_``, ``methods_used_``,
+    ``methods_skipped_``, ``scalar_cols_``, ``out_keys_``, ``in_key_``, ``notes_``.
+    """
+
+    name = "anomalous_output"
+
+    def __init__(
+        self,
+        alpha: float = 0.01,
+        calibration_fraction: float = 0.3,
+        activation_layers: Sequence[int | str] = ("last",),
+        pool: str = "mean",
+        methods: Sequence[str] = DEFAULT_METHODS,
+        conditional: bool = True,
+        seed: int = 0,
+        embedder: Embedder | None = None,
+        fdr: bool = False,
+        *,
+        input_layer: int | str | None = None,
+        n_components: int = 50,
+        knn_k: int = 10,
+        lof_neighbors: int = 20,
+        n_estimators: int = 200,
+        ridge_alpha: float = 1.0,
+        rank_folds: int = 5,
+        min_reference: int = 50,
+        artifact_dir: str | Path | None = None,
+        cluster_view: bool = True,
+        toxicity: ToxicityScorer | None = None,
+        combine: str = "fisher",
+        conditional_targets: str = "activations",
+        tail_fraction: float = 0.1,
+        reference_vocab: bool = True,
+    ) -> None:
+        if not 0.0 < float(alpha) <= 1.0:
+            raise ValueError("alpha must be in (0, 1]")
+        if not 0.0 < float(calibration_fraction) < 1.0:
+            raise ValueError("calibration_fraction must be in (0, 1)")
+        unknown = [m for m in methods if m not in DEFAULT_METHODS]
+        if unknown:
+            raise ValueError(f"unknown methods {unknown}; valid: {DEFAULT_METHODS}")
+        if not methods and not conditional:
+            raise ValueError("at least one method is required")
+        if combine not in COMBINE_RULES:
+            raise ValueError(f"combine must be one of {COMBINE_RULES}")
+        if conditional_targets not in CONDITIONAL_TARGETS:
+            raise ValueError(f"conditional_targets must be one of {CONDITIONAL_TARGETS}")
+        if not 0.0 < tail_fraction < 1.0:
+            raise ValueError("tail_fraction must be in (0, 1)")
+        if rank_folds < 2:
+            raise ValueError("rank_folds must be >= 2")
+        if n_components < 1 or knn_k < 1 or lof_neighbors < 1 or n_estimators < 1:
+            raise ValueError("n_components, knn_k, lof_neighbors, n_estimators must be >= 1")
+        self.alpha = float(alpha)
+        self.calibration_fraction = float(calibration_fraction)
+        self.activation_layers = tuple(activation_layers)
+        self.pool = pool
+        self.methods = tuple(dict.fromkeys(methods))
+        self.conditional = bool(conditional)
+        self.seed = int(seed)
+        self.embedder = embedder
+        self.fdr = bool(fdr)
+        self.input_layer = input_layer
+        self.n_components = int(n_components)
+        self.knn_k = int(knn_k)
+        self.lof_neighbors = int(lof_neighbors)
+        self.n_estimators = int(n_estimators)
+        self.ridge_alpha = float(ridge_alpha)
+        self.rank_folds = int(rank_folds)
+        self.min_reference = int(min_reference)
+        self.artifact_dir = Path(artifact_dir) if artifact_dir is not None else None
+        self.cluster_view = bool(cluster_view)
+        self.toxicity = toxicity
+        self.combine = combine
+        self.conditional_targets = conditional_targets
+        self.tail_fraction = float(tail_fraction)
+        self.reference_vocab = bool(reference_vocab)
+        self._fitted = False
+        self.requires: set[str] = self._requires_before_fit()
+
+    # -- requirements ------------------------------------------------------------------
+
+    def _requires_before_fit(self) -> set[str]:
+        req = {"outputs", "reference_run"}
+        for sel in self.activation_layers:
+            req.add(f"activations:{sel}:{self.pool}")
+        if self.conditional:
+            sel = self.input_layer if self.input_layer is not None else "first"
+            req.add(f"activations:{sel}:{self.pool}")
+        if self.embedder is not None:
+            req.add("probe_items")
+        return req
+
+    # -- layer resolution ----------------------------------------------------------------
+
+    def _resolve_layers(self, run: RunHandle) -> tuple[list[str], str | None, list[str]]:
+        notes: list[str] = []
+        available = run.layers()
+        hs = sorted((k for k in available if hidden_index(k) is not None), key=hidden_index)
+        pools = set(run.manifest.pools or [])
+        if available and self.pool not in pools:
+            notes.append(
+                f"pool {self.pool!r} not captured (have {sorted(pools)}); "
+                "activation-based methods skipped"
+            )
+            return [], None, notes
+        out_keys: list[str] = []
+        for sel in self.activation_layers:
+            if sel == "last":
+                key = hs[-1] if hs else (available[-1] if available else None)
+            else:
+                try:
+                    key = layer_key(sel, run.manifest.n_hidden_states)
+                except LayerError:
+                    key = None
+            if key is None or key not in available:
+                notes.append(f"output layer {sel!r} not captured; skipped")
+                continue
+            if key not in out_keys:
+                out_keys.append(key)
+        in_key: str | None = None
+        if self.conditional:
+            if self.input_layer is None:
+                in_key = hs[0] if hs else None
+            else:
+                try:
+                    in_key = layer_key(self.input_layer, run.manifest.n_hidden_states)
+                except LayerError:
+                    in_key = None
+            if in_key is None or in_key not in available:
+                notes.append(
+                    f"input layer {self.input_layer or 'shallowest hs'!r} not captured; "
+                    "conditional model uses no input activations"
+                )
+                in_key = None
+            elif in_key in out_keys:
+                notes.append(f"input layer {in_key} equals an output layer; conditional skipped")
+                in_key = None
+        if not out_keys:
+            notes.append("no output-side activations; activation-based features skipped")
+        return out_keys, in_key, notes
+
+    # -- feature extraction --------------------------------------------------------------
+
+    def _features(self, run: RunHandle, keys: list[str]):
+        return extract_output_features(
+            run,
+            activation_layers=keys,
+            pool=self.pool,
+            embedder=self.embedder,
+            toxicity=self.toxicity,
+        )
+
+    def _views(self, scalars: pd.DataFrame, emb: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        """Transform raw features into the matrices the methods read (train-fitted maps)."""
+        n = len(scalars)
+        v: dict[str, np.ndarray] = {}
+        S = scalars.reindex(columns=self.scalar_cols_).to_numpy(dtype=float)
+        S = np.where(np.isnan(S), self.medians_, S)
+        if self.scalar_cols_:
+            zs = (S - self.scaler_.center_) / self.z_scale_
+            xs = np.clip(self.scaler_.transform(S), -1e6, 1e6)
+        else:
+            zs = np.zeros((n, 0))
+            xs = np.zeros((n, 0))
+        v["zs"] = np.clip(zs, -1e9, 1e9)
+        blocks = [xs]
+        for key in self.out_keys_:
+            name = f"activation:{key}:{self.pool}"
+            pca, sd = self.pcas_[name]
+            blocks.append(pca.transform(np.asarray(emb[name], dtype=float)) / sd)
+        v["X"] = np.hstack(blocks) if blocks else np.zeros((n, 0))
+        if self.emb_name_ is not None:
+            E = np.asarray(emb[self.emb_name_], dtype=float) - self.emb_mean_
+            v["E"] = E
+        if "conditional" in self.methods_used_:
+            name = f"activation:{self.in_key_}:{self.pool}"
+            pca, sd = self.pcas_[name]
+            v["I"] = pca.transform(np.asarray(emb[name], dtype=float)) / sd
+            parts = []
+            if self.cond_targets_ in ("scalars", "both"):
+                parts.append(xs[:, self.target_idx_])
+            if self.cond_targets_ in ("activations", "both"):
+                parts.extend(blocks[1:])
+            v["T"] = np.hstack(parts)
+        return v
+
+    def _make_method(self, m: str) -> _Method:
+        if m == "robust_z":
+            return _RobustZ()
+        if m == "mahalanobis":
+            return _Mahalanobis()
+        if m == "iforest":
+            return _IForest(self.n_estimators, self.seed)
+        if m == "lof":
+            return _LOF(self.lof_neighbors)
+        if m == "ecod":
+            return _ECODMethod()
+        if m == "knn":
+            return _KNN(self.knn_k)
+        if m == "conditional":
+            return _Conditional(self.ridge_alpha, self.rank_folds, self.seed)
+        raise ValueError(m)  # pragma: no cover
+
+    # -- fit -------------------------------------------------------------------------------
+
+    def fit(self, reference: RunHandle) -> None:
+        """Learn "normal" from a clean reference run (see module docstring for the steps).
+
+        Raises
+        ------
+        ValueError
+            If the reference has fewer than ``min_reference`` rows, if a split is too small,
+            or if no usable feature exists.
+        """
+        n_ref = int(reference.manifest.n_inputs or len(reference.outputs()))
+        if n_ref < self.min_reference:
+            raise ValueError(
+                f"reference run has {n_ref} rows; at least min_reference={self.min_reference} "
+                "are needed"
+            )
+        notes: list[str] = []
+        out_keys, in_key, layer_notes = self._resolve_layers(reference)
+        notes += layer_notes
+        keys = out_keys + ([in_key] if in_key else [])
+        fs = self._features(reference, keys)
+        scalars = fs.scalars
+        ids = scalars.index.astype(str).to_numpy()
+        if len(ids) < self.min_reference:
+            raise ValueError(f"reference run has {len(ids)} rows (< {self.min_reference})")
+
+        # -- split
+        is_cal = split_reference(ids, self.calibration_fraction, self.seed)
+        n_cal, n_train = int(is_cal.sum()), int((~is_cal).sum())
+        if n_cal < 1 or n_train < max(10, self.rank_folds * 2):
+            raise ValueError(f"split too small: n_train={n_train}, n_cal={n_cal}")
+        tr = np.flatnonzero(~is_cal)
+        ca = np.flatnonzero(is_cal)
+        self.train_ids_ = ids[tr].tolist()
+        self.calibration_ids_ = ids[ca].tolist()
+
+        # -- reference-vocabulary text features (vocabulary from train rows only; train rows
+        #    themselves get cross-fitted values so their features are not optimistic)
+        self.vocab_: Counter | None = None
+        words = _row_words(reference) if self.reference_vocab else None
+        if words is not None:
+            self.vocab_ = Counter(w for i in tr for w in words[i])
+            vals = np.full((len(ids), 2), np.nan)
+            for i in ca:
+                vals[i] = _vocab_features(words[i], self.vocab_)
+            for idx in _kfold_indices(n_train, self.rank_folds, self.seed + 1):
+                rows = tr[idx]
+                held = Counter(w for i in rows for w in words[i])
+                cnt = self.vocab_ - held
+                for i in rows:
+                    vals[i] = _vocab_features(words[i], cnt)
+            scalars = scalars.copy()
+            scalars[list(VOCAB_FEATURES)] = vals
+
+        # -- scalar preprocessing (train only)
+        S_tr = scalars.iloc[tr]
+        keep = [c for c in scalars.columns if S_tr[c].notna().any()]
+        dropped = [c for c in scalars.columns if c not in keep]
+        if dropped:
+            notes.append(f"scalar features all-NaN on train, dropped: {dropped}")
+        self.scalar_cols_ = keep
+        if keep:
+            arr = S_tr[keep].to_numpy(dtype=float)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                self.medians_ = np.nanmedian(arr, axis=0)
+            arr = np.where(np.isnan(arr), self.medians_, arr)
+            self.scaler_ = RobustScaler().fit(arr)
+            const = self.scaler_.scale_source_ == "unit"
+            self.z_scale_ = np.where(
+                const,
+                CONSTANT_FEATURE_SCALE * np.maximum(1.0, np.abs(self.scaler_.center_)),
+                self.scaler_.scale_,
+            )
+            self.constant_features_ = [c for c, k in zip(keep, const, strict=True) if k]
+        else:
+            self.medians_ = np.zeros(0)
+            self.scaler_ = None
+            self.z_scale_ = np.zeros(0)
+            self.constant_features_ = []
+        const_set = set(self.constant_features_)
+        self.target_idx_ = np.array(
+            [i for i, c in enumerate(keep) if c not in INPUT_SIDE_FEATURES and c not in const_set],
+            dtype=int,
+        )
+        if self.constant_features_:
+            notes.append(
+                f"features constant on train (any deviation is extreme for robust_z): "
+                f"{self.constant_features_}"
+            )
+
+        # -- activation PCA (train only)
+        self.pcas_: dict[str, tuple[PCA, np.ndarray]] = {}
+        for key in keys:
+            name = f"activation:{key}:{self.pool}"
+            A = np.asarray(fs.embeddings[name], dtype=float)
+            k = max(1, min(self.n_components, n_train - 1, A.shape[1]))
+            pca = PCA(n_components=k, random_state=self.seed).fit(A[tr])
+            sd = pca.transform(A[tr]).std(axis=0, ddof=1)
+            sd = np.where(sd > 1e-12, sd, 1.0)
+            self.pcas_[name] = (pca, sd)
+        self.out_keys_ = out_keys
+        self.in_key_ = in_key
+
+        # -- embedding used by knn / nearest_clean / clusters
+        if "output" in fs.embeddings:
+            self.emb_name_ = "output"
+        elif out_keys:
+            self.emb_name_ = f"activation:{out_keys[-1]}:{self.pool}"
+        else:
+            self.emb_name_ = None
+        if self.emb_name_ is not None:
+            self.emb_mean_ = np.asarray(fs.embeddings[self.emb_name_], dtype=float)[tr].mean(0)
+
+        # -- which methods can run
+        has_x = bool(keep) or bool(out_keys)
+        used: list[str] = []
+        skipped: dict[str, str] = {}
+        for m in self.methods:
+            if m == "robust_z" and not keep:
+                skipped[m] = "no scalar features"
+            elif m == "knn" and self.emb_name_ is None:
+                skipped[m] = "no embedding (no embedder and no output-side activations)"
+            elif m in ("mahalanobis", "iforest", "lof", "ecod") and not has_x:
+                skipped[m] = "no features"
+            else:
+                used.append(m)
+        if self.conditional:
+            has_s, has_a = len(self.target_idx_) > 0, bool(out_keys)
+            want = self.conditional_targets
+            eff = {
+                "activations": "activations" if has_a else ("scalars" if has_s else None),
+                "scalars": "scalars" if has_s else ("activations" if has_a else None),
+                "both": (
+                    "both"
+                    if has_s and has_a
+                    else "activations"
+                    if has_a
+                    else "scalars"
+                    if has_s
+                    else None
+                ),
+            }[want]
+            self.cond_targets_ = eff
+            if in_key is None:
+                skipped["conditional"] = "no input-side activation layer"
+            elif eff is None:
+                skipped["conditional"] = "no output-side targets"
+            else:
+                if eff != want:
+                    notes.append(f"conditional targets {want!r} unavailable; using {eff!r}")
+                used.append("conditional")
+        if not used:
+            raise ValueError(f"no detection method can run on this reference: {skipped}")
+        self.methods_used_ = used
+        self.methods_skipped_ = skipped
+        for m, why in skipped.items():
+            notes.append(f"method {m} skipped: {why}")
+
+        # -- views, fit methods on train, out-of-fold train scores for the rank reference
+        view = self._views(scalars, fs.embeddings)
+        v_tr = _subset_view(view, tr)
+        v_ca = _subset_view(view, ca)
+        self.models_: dict[str, _Method] = {}
+        oof = pd.DataFrame(index=range(n_train), columns=used, dtype=float)
+        folds = _kfold_indices(n_train, self.rank_folds, self.seed)
+        for m in used:
+            self.models_[m] = self._make_method(m).fit(v_tr)
+            col = np.empty(n_train)
+            for idx in folds:
+                mask = np.ones(n_train, dtype=bool)
+                mask[idx] = False
+                mod = self._make_method(m).fit(_subset_view(v_tr, np.flatnonzero(mask)))
+                col[idx] = mod.score(_subset_view(v_tr, idx))
+            oof[m] = col
+        self.rank_reference_ = RankReference().fit(oof)
+        self.train_method_scores_ = oof.set_axis(self.train_ids_)
+
+        # -- calibration (out-of-sample: models never saw these rows)
+        cal_methods = self._method_scores(v_ca)
+        self._fit_tails(oof)
+        cal_scores = self._ensemble(cal_methods)
+        self.calibrator_ = ConformalCalibrator().fit(cal_scores)
+        self.calibration_scores_ = pd.Series(
+            cal_scores, index=pd.Index(self.calibration_ids_, name="input_id"), name="score"
+        )
+
+        # -- reference embedding (all reference rows) for nearest_clean and clusters
+        self.ref_ids_ = ids.tolist()
+        self.ref_input_ids_set_ = set(self.ref_ids_)
+        if self.emb_name_ is not None:
+            self.ref_emb_ = view["E"]
+            self.ref_space_ = "embedding:" + self.emb_name_
+        else:
+            self.ref_emb_ = view["X"]
+            self.ref_space_ = "scaled_scalars"
+        self.reference_run_id_ = reference.run_id
+        self.notes_ = notes
+        self.n_train_, self.n_cal_ = n_train, n_cal
+        self.requires = {"outputs", "reference_run"} | {
+            f"activations:{k}:{self.pool}" for k in keys
+        }
+        if self.embedder is not None:
+            self.requires.add("probe_items")
+        self._fitted = True
+
+    def _fit_tails(self, oof: pd.DataFrame) -> None:
+        """Exponential tail scale per method from the top ``tail_fraction`` of OOF scores."""
+        self.tail_beta_: dict[str, float] = {}
+        self.tail_max_: dict[str, float] = {}
+        for m in self.methods_used_:
+            ref = self.rank_reference_.sorted_[m]
+            n = ref.size
+            k = min(n - 1, max(10, int(math.ceil(self.tail_fraction * n))))
+            u = ref[n - k - 1]
+            beta = float(np.mean(ref[n - k :] - u)) if k > 0 else 0.0
+            top = float(ref[-1])
+            floor = 1e-9 * max(1.0, abs(top))
+            self.tail_beta_[m] = beta if math.isfinite(beta) and beta > floor else floor
+            self.tail_max_[m] = top
+
+    def method_tail_p(self, method_scores: pd.DataFrame) -> pd.DataFrame:
+        """Per-method upper-tail probability of raw scores against the OOF train scores.
+
+        Inside the train range: ``(n (1 - r) + 1) / (n + 1)`` with ``r`` the mid-rank ECDF
+        (:class:`stats.RankReference`). Beyond the train maximum the tail is extrapolated
+        exponentially, ``exp(-(s - max) / beta) / (n + 1)``, with ``beta`` the mean excess of
+        the top ``tail_fraction`` of train scores (peaks-over-threshold MLE for a shape-0
+        GPD). These are descriptive tail probabilities used for ensembling, *not* the
+        conformal p-values.
+        """
+        ranks = self.rank_reference_.transform(method_scores[self.methods_used_])
+        out = {}
+        for m in self.methods_used_:
+            n = self.rank_reference_.sorted_[m].size
+            r = ranks[m].to_numpy(dtype=float)
+            s = method_scores[m].to_numpy(dtype=float)
+            p = (n * (1.0 - r) + 1.0) / (n + 1.0)
+            over = s > self.tail_max_[m]
+            with np.errstate(over="ignore", invalid="ignore"):
+                ext = np.exp(-(s - self.tail_max_[m]) / self.tail_beta_[m]) / (n + 1.0)
+            p = np.where(over, np.maximum(ext, 1e-300), p)
+            out[m] = p
+        return pd.DataFrame(out, index=method_scores.index, columns=self.methods_used_)
+
+    def _ensemble(self, method_scores: pd.DataFrame) -> np.ndarray:
+        """Combine per-method scores into the ensemble score (higher = more anomalous)."""
+        if self.combine == "mean":
+            return rank_average(method_scores, self.rank_reference_).to_numpy()
+        p = self.method_tail_p(method_scores).to_numpy()
+        with np.errstate(invalid="ignore"):
+            lp = -np.log(p)
+        valid = ~np.isnan(lp)
+        return np.where(valid.any(axis=1), np.where(valid, lp, 0.0).sum(axis=1), np.nan)
+
+    def _method_scores(self, view: dict[str, np.ndarray]) -> pd.DataFrame:
+        cols = {m: self.models_[m].score(view) for m in self.methods_used_}
+        return pd.DataFrame(cols, columns=self.methods_used_)
+
+    # -- score -----------------------------------------------------------------------------
+
+    def score(self, run: RunHandle) -> DetectorResult:
+        """Score every output of ``run``; see the module docstring for the columns.
+
+        Raises
+        ------
+        RuntimeError
+            If called before ``fit``.
+        ValueError
+            If the run lacks an activation layer / pool the detector was fitted on.
+        """
+        if not self._fitted:
+            raise RuntimeError("AnomalousOutputDetector is not fitted; call fit() first")
+        keys = self.out_keys_ + ([self.in_key_] if self.in_key_ else [])
+        avail = run.layers()
+        missing_layers = [k for k in keys if k not in avail]
+        if missing_layers or (keys and self.pool not in (run.manifest.pools or [])):
+            raise ValueError(
+                f"run {run.run_id} lacks activations {missing_layers or keys} "
+                f"(pool {self.pool!r}) that the detector was fitted on"
+            )
+        fs = self._features(run, keys)
+        scalars = fs.scalars
+        if self.vocab_ is not None:
+            words = _row_words(run)
+            if words is not None:
+                scalars = scalars.copy()
+                scalars[list(VOCAB_FEATURES)] = np.array(
+                    [_vocab_features(w, self.vocab_) for w in words]
+                ).reshape(-1, 2)
+        n = len(scalars)
+        notes = list(self.notes_)
+        missing_feats = [c for c in self.scalar_cols_ if c not in scalars.columns]
+        if missing_feats:
+            notes.append(f"features missing in the scored run, median-imputed: {missing_feats}")
+        view = self._views(scalars, fs.embeddings)
+        ms = self._method_scores(view)
+        ens = self._ensemble(ms)
+        p = self.calibrator_.p_values(ens)
+        q = benjamini_hochberg(p)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            threshold = self.calibrator_.threshold(self.alpha)
+        flag = (q <= self.alpha) if self.fdr else (p <= self.alpha)
+
+        ids = scalars.index.astype(str).tolist()
+        out = run.outputs().sort_values("input_index")
+        frame = pd.DataFrame(
+            {
+                "input_id": ids,
+                "input_index": out["input_index"].to_numpy(dtype=np.int64),
+                "score": ens,
+            }
+        )
+        for m in self.methods_used_:
+            frame[f"score_{m}"] = ms[m].to_numpy()
+        frame["p_value"] = p
+        frame["q_value"] = q
+        frame["flag"] = flag
+        frame["top_features"] = self._top_features(view["zs"])
+        frame["nearest_clean"] = self._nearest_clean(view)
+
+        artifacts: dict[str, Path] = {}
+        cluster_info: dict[str, Any] = {}
+        if self.cluster_view:
+            labels, path, cluster_info = self._clusters(run, ids, view)
+            frame["cluster"] = labels
+            artifacts["clusters"] = path
+
+        n_le = int(np.sum(p <= self.alpha))
+        n_flagged = int(flag.sum())
+        binom_p = float(sps.binomtest(n_le, n, self.alpha, alternative="greater").pvalue)
+        # Calibration-aware test: given exchangeability the conditional FPR is
+        # Beta(k, n_cal + 1 - k), k = floor(alpha (n_cal + 1)), so the count is beta-binomial.
+        k = int(math.floor(self.alpha * (self.n_cal_ + 1) + 1e-9))
+        if 0 < k <= self.n_cal_:
+            bb_p = float(sps.betabinom.sf(n_le - 1, n, k, self.n_cal_ + 1 - k))
+        else:
+            bb_p = 1.0 if n_le == 0 else 0.0
+        summary: dict[str, Any] = {
+            "detector": self.name,
+            "reference_run_id": self.reference_run_id_,
+            "run_id": run.run_id,
+            "alpha": self.alpha,
+            "fdr": self.fdr,
+            "flag_rule": "q_value <= alpha" if self.fdr else "p_value <= alpha",
+            "n": n,
+            "n_flagged": n_flagged,
+            "n_p_le_alpha": n_le,
+            "expected_false_positives": self.alpha * n,
+            "threshold": None if not math.isfinite(threshold) else float(threshold),
+            "methods": list(self.methods_used_),
+            "methods_skipped": dict(self.methods_skipped_),
+            "calibration_size": self.n_cal_,
+            "train_size": self.n_train_,
+            "min_attainable_p": 1.0 / (self.n_cal_ + 1),
+            "binomial_p_value": binom_p,
+            "binomial_test": (
+                "n_p_le_alpha vs Binomial(n, alpha), one-sided greater; treats p-values as "
+                "independent although they share the calibration set (anti-conservative), "
+                "betabinom_p_value accounts for that"
+            ),
+            "betabinom_p_value": bb_p,
+            "output_layers": list(self.out_keys_),
+            "input_layer": self.in_key_,
+            "pool": self.pool,
+            "embedding_space": self.ref_space_,
+            "features": list(self.scalar_cols_),
+            "notes": notes,
+        }
+        summary.update(cluster_info)
+        if self.alpha < 1.0 / (self.n_cal_ + 1):
+            summary["notes"].append(
+                f"calibration set ({self.n_cal_}) too small for alpha={self.alpha}: "
+                "nothing can be flagged"
+            )
+        json.dumps(summary)  # fail loudly if not serialisable
+        flags = frame[frame["flag"]].copy()
+        return DetectorResult(scores=frame, flags=flags, summary=summary, artifacts=artifacts)
+
+    # -- evidence ----------------------------------------------------------------------------
+
+    def _top_features(self, zs: np.ndarray, k: int = 3) -> list[list[str]]:
+        if zs.shape[1] == 0:
+            return [[] for _ in range(zs.shape[0])]
+        order = np.argsort(-np.abs(zs), axis=1, kind="stable")[:, :k]
+        cols = self.scalar_cols_
+        return [[f"{cols[j]}={zs[i, j]:+.3g}" for j in row] for i, row in enumerate(order)]
+
+    def _nearest_clean(self, view: dict[str, np.ndarray], k: int = 3) -> list[list[str]]:
+        q = view["E"] if self.emb_name_ is not None else view["X"]
+        ref = self.ref_emb_
+        if ref.shape[1] == 0:
+            return [[] for _ in range(q.shape[0])]
+        kk = min(k, ref.shape[0])
+        if self.emb_name_ is not None:
+            nn = NearestNeighbors(n_neighbors=kk, metric="cosine", algorithm="brute").fit(ref)
+        else:
+            nn = NearestNeighbors(n_neighbors=kk).fit(ref)
+        _, idx = nn.kneighbors(q)
+        return [[self.ref_ids_[j] for j in row] for row in idx]
+
+    def _clusters(
+        self, run: RunHandle, ids: list[str], view: dict[str, np.ndarray]
+    ) -> tuple[np.ndarray, Path, dict[str, Any]]:
+        """HDBSCAN over reference + run embeddings; marks noise and new small clusters."""
+        q = view["E"] if self.emb_name_ is not None else view["X"]
+        ref = self.ref_emb_
+        Z = np.vstack([ref, q])
+        if self.emb_name_ is not None:
+            Z = _cosine_rows(Z)
+        n_ref, n_run = ref.shape[0], q.shape[0]
+        if Z.shape[1] > 10 and Z.shape[0] > 11:
+            Z = PCA(n_components=10, random_state=self.seed).fit_transform(Z)
+        min_size = max(5, int(round(0.001 * Z.shape[0])))
+        if Z.shape[0] >= 2 and Z.shape[1] > 0:
+            labels = HDBSCAN(min_cluster_size=min(min_size, max(2, Z.shape[0]))).fit_predict(Z)
+        else:
+            labels = np.full(Z.shape[0], -1)
+        src = np.array(["reference"] * n_ref + ["run"] * n_run)
+        small = 0.005 * Z.shape[0]
+        new_small: set[int] = set()
+        for lab in np.unique(labels):
+            if lab < 0:
+                continue
+            members = labels == lab
+            if members.sum() < small and not np.any(members & (src == "reference")):
+                new_small.add(int(lab))
+        table = pd.DataFrame(
+            {
+                "input_id": list(self.ref_ids_) + list(ids),
+                "source": src,
+                "cluster": labels,
+                "is_noise": labels < 0,
+                "is_new_small_cluster": [int(x) in new_small for x in labels],
+            }
+        )
+        if self.artifact_dir is not None:
+            out_dir = self.artifact_dir
+            out_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            out_dir = Path(tempfile.mkdtemp(prefix="anomalous_output_"))
+        safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in run.run_id)
+        path = out_dir / f"clusters_{safe}.csv"
+        table.to_csv(path, index=False)
+        run_rows = table.iloc[n_ref:]
+        info = {
+            "n_clusters": int(len({x for x in labels if x >= 0})),
+            "n_noise_run": int(run_rows["is_noise"].sum()),
+            "n_new_small_cluster_run": int(run_rows["is_new_small_cluster"].sum()),
+            "new_small_clusters": sorted(new_small),
+        }
+        return labels[n_ref:], path, info
