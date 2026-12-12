@@ -350,3 +350,109 @@ def test_benchmark_default_layers():
     assert bh.evenly_spaced(3) == [1, 2]
     ps = bh.synth_probe_set(50)
     assert len({i.id for i in ps.items}) == 50
+
+
+def test_benchmark_input_builder_exact_lengths(tiny_models):
+    from transformers import AutoTokenizer
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import benchmark_harness as bh
+    finally:
+        sys.path.pop(0)
+    for arch in ("gpt2", "llama", "bert"):
+        tok = AutoTokenizer.from_pretrained(tiny_models[arch])
+        texts, lengths = bh.build_inputs(tok, 30, 40)
+        assert set(lengths) == {40}, arch
+        assert len(set(texts)) == 30  # inputs differ
+        assert all(len(tok(t)["input_ids"]) == 40 for t in texts)
+    with pytest.raises(ValueError):
+        bh.synth_probe_set(3, ["a"])
+
+
+def test_benchmark_input_tokens_exact_and_report_keys(tiny_models):
+    res = _bench(
+        tiny_models["gpt2"],
+        "--n-inputs",
+        "12",
+        "--layers",
+        "1",
+        "--input-tokens",
+        "40",
+        "--per-token-inputs",
+        "2",
+    )
+    assert res.returncode == 0, res.stderr
+    rep = json.loads(res.stdout.strip().splitlines()[-1])
+    assert rep["token_lengths"] == {"mean": 40.0, "min": 40, "max": 40}
+    assert rep["requested_input_tokens"] == 40 and rep["exact_token_length"] is True
+    for key in (
+        "model_load_seconds",
+        "wall_seconds",
+        "inputs_per_second",
+        "projected_seconds_for_10k",
+        "within_budget",
+        "device",
+        "store_bytes",
+        "projected_store_bytes_for_10k",
+        "generation",
+        "per_token_inputs",
+    ):
+        assert key in rep, key
+    assert rep["per_token_inputs"] == 2 and rep["generation"]["max_new_tokens"] == 0
+    assert "peak_gpu_memory_bytes" not in rep  # CPU run
+
+
+def test_benchmark_input_tokens_above_max_length_exits_1(tiny_models):
+    res = _bench(tiny_models["gpt2"], "--n-inputs", "4", "--input-tokens", "65")
+    assert res.returncode == 1
+    assert "--input-tokens" in res.stderr
+
+
+def test_load_config_resolves_relative_model_dir(tmp_path, tiny_models, monkeypatch):
+    cfg_dir = tmp_path / "proj"
+    cfg_dir.mkdir()
+    (cfg_dir / "models" / "m").mkdir(parents=True)
+    d = _config_dict(tiny_models["gpt2"])
+    d["model"]["name_or_path"] = "models/m"
+    p = cfg_dir / "c.json"
+    p.write_text(json.dumps(d))
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    cfg, _ = load_config(p)
+    assert cfg.model.name_or_path == str((cfg_dir / "models" / "m").resolve())
+
+
+def test_load_config_leaves_hub_ids_and_missing_paths(tmp_path, tiny_models, monkeypatch):
+    (tmp_path / "cwd_only").mkdir()
+    monkeypatch.chdir(tmp_path)  # a dir exists relative to cwd, not to the config
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    for name in ("org/some-model", "cwd_only"):
+        d = _config_dict(tiny_models["gpt2"])
+        d["model"]["name_or_path"] = name
+        p = cfg_dir / "c.json"
+        p.write_text(json.dumps(d))
+        cfg, _ = load_config(p)
+        assert cfg.model.name_or_path == name
+    d = _config_dict(tiny_models["gpt2"])  # absolute stays as-is
+    p.write_text(json.dumps(d))
+    assert load_config(p)[0].model.name_or_path == d["model"]["name_or_path"]
+
+
+def test_run_failure_before_manifest_is_tracked(tmp_path, tiny_models):
+    d = _config_dict(
+        tiny_models["gpt2"],
+        engine={"store": str(tmp_path / "store"), "probes": str(tmp_path / "probes")},
+    )
+    d["probe_set"] = {"name": "no-such-probe-set", "version": "1"}
+    p = tmp_path / "run.yaml"
+    p.write_text(yaml.safe_dump(d))
+    res = _invoke("run", p)
+    assert res.exit_code != 0
+    lines = (tmp_path / "store" / "tracking.jsonl").read_text().splitlines()
+    entries = [json.loads(x) for x in lines]
+    assert len(entries) == 1
+    assert entries[0]["status"] == "failed_before_run" and entries[0]["run_id"] is None
+    assert entries[0]["error"] and entries[0]["config_hash"]

@@ -119,6 +119,22 @@ def _engine_settings(section: Any, base: Path, name: str) -> EngineSettings:
     return EngineSettings(store, probes, tracker, tracking, explicit)
 
 
+def _resolve_model_path(raw: dict[str, Any], base: Path) -> None:
+    """Make a relative ``model.name_or_path`` absolute if it is a directory next to the config.
+
+    Anything else (absolute paths, hub ids, missing paths) is left untouched.
+    """
+    model = raw.get("model")
+    if not isinstance(model, dict):
+        return
+    value = model.get("name_or_path")
+    if not isinstance(value, str) or not value or Path(value).expanduser().is_absolute():
+        return
+    candidate = base / value
+    if candidate.is_dir():
+        model["name_or_path"] = str(candidate.resolve())
+
+
 def load_config(
     path: str | Path, overrides: list[str] | None = None
 ) -> tuple[RunConfig, EngineSettings]:
@@ -131,6 +147,7 @@ def load_config(
     p = Path(path)
     raw = apply_overrides(read_config_dict(p), overrides or [])
     engine = raw.pop("engine", None)
+    _resolve_model_path(raw, p.resolve().parent)
     settings = _engine_settings(engine, p.resolve().parent, p.name)
     try:
         cfg = RunConfig.from_dict(raw)

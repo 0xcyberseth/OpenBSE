@@ -8,9 +8,20 @@ Numerical contract (see ``run_inference``):
 * Pooling, log-softmax, entropy and margins are computed in float32 regardless of the
   model's compute dtype. Pooling never multiplies by the mask (``NaN * 0`` is NaN);
   it selects or ``where``-masks real positions.
+* Masks and lengths always come from the tokenizer's ``attention_mask``, never from
+  ``token == pad`` comparisons, so a real input token equal to the pad id (e.g. EOS
+  when ``pad == eos``) is never treated as padding. For decoder classifiers that pool
+  at the "rightmost non-pad token" the runner corrects the rows where that rule would
+  skip real trailing pad-id tokens (see ``_seq_cls_logits``).
+* Sequence lengths are bounded by the model's maximum positions: ``max_length`` is
+  clamped to it (with a warning when that truncates an input), and a generation pass
+  that could exceed it is refused before anything is written.
 * Generation is a separate pass with LEFT padding and an explicit ``GenerationConfig``;
   the model's shipped generation defaults are swapped out for the duration so they
-  cannot change the decoding strategy.
+  cannot change the decoding strategy. Generated-token log-probs come from the raw
+  (unwarped) scores and are extracted step by step with bounded memory
+  (``_ChosenLogprobRecorder``): no ``[batch, steps, vocab]`` tensor is ever kept.
+* fp16 storage overflow follows ``capture.fp16_overflow`` (``error`` | ``warn``).
 * RNGs are seeded from ``config.seed`` and deterministic algorithms are enabled
   (warn-only) for the duration of the run; the previous global setting is restored.
 """
@@ -37,7 +48,7 @@ from ..core.types import (
     OUTPUT_COLUMNS_SEQ_CLS,
     ProbeSet,
 )
-from .loader import LoadedModel
+from .loader import LoadedModel, max_positions
 
 _STORE_DTYPES: dict[str, torch.dtype] = {"float16": torch.float16, "float32": torch.float32}
 
@@ -48,8 +59,10 @@ class InferenceResult:
 
     ``layer_keys``: ``str(selector) -> canonical key`` in config order.
     ``hidden_sizes``: canonical key -> activation width.
-    ``per_token_input_indices``: inputs that have per-token activations, ascending.
-    ``warnings``: non-fatal issues (e.g. fp16 overflow when casting for storage).
+    ``per_token_input_indices``: inputs that have per-token activations, ascending
+    (``[]`` when no layers are captured).
+    ``warnings``: non-fatal issues (``max_length`` clamped to the model's maximum
+    positions, fp16 overflow under ``fp16_overflow="warn"``, non-finite activations).
     """
 
     n_inputs: int
@@ -235,8 +248,14 @@ def build_generation_config(gen: GenerationSpec, pad_token_id: int | None, eos_i
     """Explicit ``transformers.GenerationConfig`` for a ``GenerationSpec``.
 
     Greedy: ``do_sample=False`` with no sampling parameters. Sampled: ``do_sample=True``,
-    ``temperature``, ``top_p``, ``top_k`` from the spec (default 0 disables transformers' implicit top_k=50) and
-    ``num_return_sequences=num_samples``. Always single-beam, raw logits returned.
+    ``temperature``, ``top_p``, ``top_k`` from the spec (default 0 disables transformers'
+    implicit top_k=50) and ``num_return_sequences=num_samples``. Always single-beam and
+    ``return_dict_in_generate``; ``output_logits``/``output_scores`` are off (the runner
+    records log-probs per step instead of keeping ``[steps, batch, vocab]`` logits).
+
+    This is the declarative config. ``run_inference`` executes it through
+    ``_split_sampling_warpers``, which moves temperature/top-k/top-p into explicit
+    logits processors placed after the log-prob recorder.
     """
     from transformers import GenerationConfig
 
@@ -246,7 +265,7 @@ def build_generation_config(gen: GenerationSpec, pad_token_id: int | None, eos_i
         "pad_token_id": pad_token_id,
         "eos_token_id": (eos_ids[0] if len(eos_ids) == 1 else eos_ids) if eos_ids else None,
         "return_dict_in_generate": True,
-        "output_logits": True,
+        "output_logits": False,
         "output_scores": False,
     }
     if gen.do_sample:
@@ -260,6 +279,84 @@ def build_generation_config(gen: GenerationSpec, pad_token_id: int | None, eos_i
     else:
         kwargs.update(do_sample=False, num_return_sequences=1)
     return GenerationConfig(**kwargs)
+
+
+def _split_sampling_warpers(gen_cfg: Any) -> tuple[Any, list[Any]]:
+    """Split a declarative ``GenerationConfig`` into (execution config, warpers).
+
+    transformers appends user logits processors *after* the ones it builds itself, so a
+    recorder passed to ``generate`` would see temperature/top-k/top-p-warped scores.
+    The execution config therefore disables those warpers (``temperature=1.0``,
+    ``top_k=0``, ``top_p=1.0``: transformers builds no processor for these values) and
+    the same warpers are returned to be applied explicitly, in transformers' order
+    (temperature, top-k, top-p; ``min_tokens_to_keep=1`` as for single-beam sampling),
+    after the recorder. Sampling and RNG use are unchanged.
+    """
+    import copy
+
+    from transformers import TemperatureLogitsWarper, TopKLogitsWarper, TopPLogitsWarper
+
+    warpers: list[Any] = []
+    if not gen_cfg.do_sample:
+        return gen_cfg, warpers
+    for name in ("top_h", "min_p", "typical_p", "epsilon_cutoff", "eta_cutoff"):
+        v = getattr(gen_cfg, name, None)
+        if v is not None and not (name == "typical_p" and v >= 1.0) and v != 0.0:
+            raise ValueError(f"unsupported sampling parameter {name}={v!r}")
+    t, k, p = gen_cfg.temperature, gen_cfg.top_k, gen_cfg.top_p
+    if t is not None and t != 1.0:
+        warpers.append(TemperatureLogitsWarper(t))
+    if k is not None and k != 0:
+        warpers.append(TopKLogitsWarper(top_k=k, min_tokens_to_keep=1))
+    if p is not None and p < 1.0:
+        warpers.append(TopPLogitsWarper(top_p=p, min_tokens_to_keep=1))
+    exec_cfg = copy.deepcopy(gen_cfg)
+    exec_cfg.temperature = 1.0
+    exec_cfg.top_k = 0
+    exec_cfg.top_p = 1.0
+    return exec_cfg, warpers
+
+
+class _ChosenLogprobRecorder:
+    """Logits processor that records the raw log-prob of every generated token.
+
+    Must be the first processor ``generate`` applies (see ``_split_sampling_warpers``),
+    so ``scores`` are the raw fp32 logits of the step. Each call converts them to fp32
+    ``log_softmax`` and keeps only that one ``[N, V]`` tensor; on the next call the
+    token chosen from it is ``input_ids[:, -1]`` and its log-prob is gathered into a
+    ``[N]`` vector, after which the old ``[N, V]`` tensor is released. ``finish``
+    gathers the last step from the returned sequences. Extra memory is therefore one
+    ``[N, V]`` step plus ``[N, steps]`` scalars, never ``[N, steps, V]``.
+    The processor returns ``scores`` unchanged.
+    """
+
+    def __init__(self) -> None:
+        self.pending: torch.Tensor | None = None
+        self.chosen: list[torch.Tensor] = []
+
+    def __call__(self, input_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
+        if self.pending is not None:
+            last = input_ids[:, -1:].to(self.pending.device)
+            self.chosen.append(self.pending.gather(1, last).squeeze(1))
+        self.pending = torch.log_softmax(scores.float(), dim=-1)
+        return scores
+
+    def finish(self, sequences: torch.Tensor, n_new: int) -> torch.Tensor:
+        """``[N, n_new]`` fp32 log-probs of the last ``n_new`` tokens of ``sequences``; resets."""
+        if self.pending is not None:
+            last = sequences[:, -1:].to(self.pending.device)
+            self.chosen.append(self.pending.gather(1, last).squeeze(1))
+        n_rows = sequences.shape[0]
+        out = (
+            torch.stack(self.chosen, dim=1)
+            if self.chosen
+            else torch.empty((n_rows, 0), dtype=torch.float32)
+        )
+        self.pending = None
+        self.chosen = []
+        if out.shape != (n_rows, n_new):
+            raise RuntimeError(f"recorded {out.shape[1]} log-prob steps for {n_new} new tokens")
+        return out
 
 
 def _float(x: torch.Tensor | float) -> float:
@@ -279,10 +376,16 @@ def _margin(logits: torch.Tensor) -> float:
 
 
 class _CastChecker:
-    """Casts fp32 tensors to the store dtype and counts newly non-finite values."""
+    """Casts fp32 tensors to the store dtype and counts newly non-finite values.
 
-    def __init__(self, store_dtype: str):
+    ``overflow_policy="error"`` raises ``ValueError`` on the first cast that turns finite
+    values into inf (before the caller writes them); ``"warn"`` counts them for
+    ``warnings()``. Values already non-finite in fp32 are only ever reported.
+    """
+
+    def __init__(self, store_dtype: str, overflow_policy: str = "error"):
         self.store_dtype = store_dtype
+        self.overflow_policy = overflow_policy
         self.torch_dtype = _STORE_DTYPES[store_dtype]
         self.overflow: dict[tuple[str, str], int] = {}
         self.nonfinite_fp32: dict[tuple[str, str], int] = {}
@@ -294,6 +397,13 @@ class _CastChecker:
             self.nonfinite_fp32[(key, what)] = self.nonfinite_fp32.get((key, what), 0) + n_bad_fp32
         out = values.to(self.torch_dtype)
         n_over = int((finite & ~torch.isfinite(out)).sum())
+        if n_over and self.overflow_policy == "error":
+            raise ValueError(
+                f"{self.store_dtype} overflow at layer {key} ({what}): {n_over} finite fp32 "
+                f"value(s) exceed the {self.store_dtype} range and would be stored as inf. "
+                "Set capture.store_dtype: float32 (or capture.fp16_overflow: warn to store "
+                "inf and record a warning)"
+            )
         if n_over:
             self.overflow[(key, what)] = self.overflow.get((key, what), 0) + n_over
         return out.cpu().numpy()
@@ -340,6 +450,96 @@ def _tokenize(tokenizer: Any, texts: list[str], max_length: int) -> dict[str, to
 # --------------------------------------------------------------------------
 
 
+def _position_limits(
+    config: RunConfig, loaded: LoadedModel, texts: list[str], ids: list[str], generate: bool
+) -> tuple[int, list[int], list[str]]:
+    """Effective ``max_length``, untruncated token counts, and warnings.
+
+    ``max_length`` is clamped to the model's maximum positions; a warning is recorded
+    when the clamp truncates at least one input that ``config.max_length`` would have
+    kept longer. With generation, the longest (truncated) prompt plus
+    ``max_new_tokens`` must fit in the maximum positions, else ``ValueError``.
+    """
+    limit = max_positions(getattr(loaded.model, "config", None))
+    full_lens = [
+        len(x) for x in loaded.tokenizer(texts, truncation=False, padding=False)["input_ids"]
+    ]
+    warnings: list[str] = []
+    eff = config.max_length
+    if limit is not None and eff > limit:
+        eff = limit
+        cut = sum(1 for f in full_lens if f > limit)
+        if cut:
+            warnings.append(
+                f"max_length={config.max_length} exceeds the model's maximum positions "
+                f"({limit}); clamped to {limit}: {cut} input(s) truncated to {limit} tokens"
+            )
+    if generate and limit is not None:
+        mnt = config.generation.max_new_tokens
+        longest = max(range(len(texts)), key=lambda i: min(full_lens[i], eff))
+        plen = min(full_lens[longest], eff)
+        if plen + mnt > limit:
+            raise ValueError(
+                f"generation could exceed the model's maximum positions ({limit}): input "
+                f"{ids[longest]!r} has {plen} prompt tokens (after truncation to max_length="
+                f"{eff}) + max_new_tokens={mnt} = {plen + mnt}. Lower max_length or "
+                "generation.max_new_tokens"
+            )
+    return eff, full_lens, warnings
+
+
+@contextlib.contextmanager
+def _score_head_hook(model: torch.nn.Module, enabled: bool) -> Iterator[dict[str, torch.Tensor]]:
+    """Capture the per-position output of a decoder classifier's ``score`` head, if any."""
+    captured: dict[str, torch.Tensor] = {}
+    head = getattr(model, "score", None) if enabled else None
+    if not isinstance(head, torch.nn.Module):
+        yield captured
+        return
+
+    def hook(_m: torch.nn.Module, _i: Any, out: Any) -> None:
+        if isinstance(out, torch.Tensor) and out.dim() == 3:
+            captured["score"] = out
+
+    handle = head.register_forward_hook(hook)
+    try:
+        yield captured
+    finally:
+        handle.remove()
+
+
+def _seq_cls_logits(
+    out_logits: torch.Tensor,
+    head_out: torch.Tensor | None,
+    input_ids: torch.Tensor,
+    lengths: torch.Tensor,
+    pad_id: int | None,
+) -> torch.Tensor:
+    """Per-input classifier logits ``[B, C]``, robust to real tokens equal to the pad id.
+
+    Decoder classifiers (GPT-2, Llama, ...) pool at the rightmost token ``!= pad_token_id``.
+    With ``pad == eos`` an input ending in EOS would be pooled at the wrong position.
+    For exactly those rows (last real token, per the attention mask, equals ``pad_id``)
+    and only if the model's logits are verified to be the head output at the
+    rightmost-non-pad position, the head output at the true last real token is used.
+    All other rows use the model's logits unchanged.
+    """
+    if head_out is None or pad_id is None or head_out.shape[:2] != input_ids.shape:
+        return out_logits
+    rows = list(range(input_ids.shape[0]))
+    fixed = out_logits.clone()
+    positions = torch.arange(input_ids.shape[1], device=input_ids.device)
+    for j in rows:
+        last = int(lengths[j]) - 1
+        if int(input_ids[j, last]) != pad_id:
+            continue
+        non_pad = (input_ids[j] != pad_id).to(torch.int64)
+        hf_pos = int((positions * non_pad).argmax())
+        if torch.equal(out_logits[j], head_out[j, hf_pos].to(out_logits.dtype)):
+            fixed[j] = head_out[j, last].to(out_logits.dtype)
+    return fixed
+
+
 def run_inference(
     config: RunConfig,
     loaded: LoadedModel,
@@ -351,16 +551,22 @@ def run_inference(
     """Run every probe item through the model and write results to ``writer``.
 
     Writes the probe items, pooled activations (``[n_inputs, hidden]`` per captured layer
-    and pool), per-token activations for a seeded subset of inputs, and the ``outputs``
-    frame (columns exactly ``output_columns(config)``, sorted by ``input_index``).
-    Does not call ``writer.finalize``.
+    and pool), per-token activations for a seeded subset of inputs (none when no layers
+    are captured), and the ``outputs`` frame (columns exactly ``output_columns(config)``,
+    sorted by ``input_index``; ``input_token_ids`` are the ``n_tokens`` model input ids,
+    row ``t`` of the per-token activations). Does not call ``writer.finalize``.
+
+    ``max_length`` is clamped to the model's maximum positions (warning when this
+    truncates an input).
 
     ``progress(done, total)`` is called after each batch; units are inputs processed,
     summed over passes (``total = n_inputs`` or ``2 * n_inputs`` when generating).
 
     Raises ``ConfigError`` for an invalid config, ``ValueError`` if the probe set or
-    model spec do not match the config or the probe set is empty, and ``LayerError``
-    for unresolvable layer selectors.
+    model spec do not match the config, the probe set is empty, generation could exceed
+    the model's maximum positions (all raised before anything is written) or a float16
+    cast overflows under ``capture.fp16_overflow="error"``, and ``LayerError`` for
+    unresolvable layer selectors.
     """
     config.validate()
     if (probe_set.name, probe_set.version) != (config.probe_set.name, config.probe_set.version):
@@ -382,23 +588,30 @@ def run_inference(
     total = n * n_passes
     done = 0
 
-    writer.write_probe_items(probe_set.to_frame())
-
-    layer_keys, hs_index, modules = _resolve_layers(config, loaded)
-    capture_keys = list(layer_keys.values())
-    pools = list(config.capture.pools)
-    per_token = select_per_token_indices(n, config.capture.per_token_inputs, config.seed)
-    per_token_set = set(per_token)
-    hidden_sizes: dict[str, int] = {}
-    checker = _CastChecker(config.capture.store_dtype)
-
     model = loaded.model
     tokenizer = loaded.tokenizer
     device = loaded.device
     texts = [it.text for it in probe_set.items]
     ids = [it.id for it in probe_set.items]
+    max_length, full_lens, warnings = _position_limits(config, loaded, texts, ids, generate)
+
+    writer.write_probe_items(probe_set.to_frame())
+
+    layer_keys, hs_index, modules = _resolve_layers(config, loaded)
+    capture_keys = list(layer_keys.values())
+    pools = list(config.capture.pools)
+    per_token = (
+        select_per_token_indices(n, config.capture.per_token_inputs, config.seed)
+        if capture_keys
+        else []
+    )
+    per_token_set = set(per_token)
+    hidden_sizes: dict[str, int] = {}
+    checker = _CastChecker(config.capture.store_dtype, config.capture.fp16_overflow)
+
     rows: list[dict[str, Any]] = [{} for _ in range(n)]
     bs = config.batch_size
+    pad_id = getattr(getattr(model, "config", None), "pad_token_id", None)
 
     forward_kwargs: dict[str, Any] = {"return_dict": True}
     if hs_index:
@@ -411,15 +624,12 @@ def run_inference(
         with (
             _padding_side(tokenizer, "right"),
             _module_hooks(model, modules) as captured,
+            _score_head_hook(model, task == "seq_cls") as head,
             torch.inference_mode(),
         ):
             for start in range(0, n, bs):
                 batch_texts = texts[start : start + bs]
-                full_lens = [
-                    len(x)
-                    for x in tokenizer(batch_texts, truncation=False, padding=False)["input_ids"]
-                ]
-                enc = _tokenize(tokenizer, batch_texts, config.max_length)
+                enc = _tokenize(tokenizer, batch_texts, max_length)
                 input_ids = enc["input_ids"].to(device)
                 attn = enc["attention_mask"].to(device)
                 lengths = attn.sum(dim=1)
@@ -429,6 +639,7 @@ def run_inference(
                             f"input {ids[start + j]!r} (index {start + j}) tokenizes to zero tokens"
                         )
                 captured.clear()
+                head.clear()
                 out = model(input_ids=input_ids, attention_mask=attn, **forward_kwargs)
 
                 # -- activations
@@ -483,6 +694,10 @@ def run_inference(
                             )
 
                 # -- outputs
+                if task == "seq_cls":
+                    cls_logits = _seq_cls_logits(
+                        out.logits, head.get("score"), input_ids, lengths, pad_id
+                    )
                 for j in range(input_ids.shape[0]):
                     i = start + j
                     length = int(lengths[j])
@@ -490,22 +705,28 @@ def run_inference(
                     row["input_index"] = i
                     row["input_id"] = ids[i]
                     row["n_tokens"] = length
-                    row["truncated"] = bool(full_lens[j] > config.max_length)
+                    row["truncated"] = bool(full_lens[i] > max_length)
+                    row["input_token_ids"] = [int(x) for x in input_ids[j, :length].tolist()]
                     if task == "causal_lm":
                         _causal_lm_scores(
                             row, out.logits[j, :length], input_ids[j, :length], config
                         )
                     elif task == "seq_cls":
-                        _seq_cls_scores(row, out.logits[j])
+                        _seq_cls_scores(row, cls_logits[j])
                 done += len(batch_texts)
                 if progress is not None:
                     progress(done, total)
 
         # ---- pass 2: generation (left padding) -------------------------------
         if generate:
+            from transformers import LogitsProcessorList
+
             gen_cfg = build_generation_config(
                 config.generation, tokenizer.pad_token_id, _eos_ids(loaded)
             )
+            exec_cfg, warpers = _split_sampling_warpers(gen_cfg)
+            recorder = _ChosenLogprobRecorder()
+            processors = LogitsProcessorList([recorder, *warpers])
             eos_set = set(_eos_ids(loaded))
             ns = config.generation.num_samples
             with (
@@ -516,24 +737,22 @@ def run_inference(
                 torch.manual_seed(config.seed)
                 for start in range(0, n, bs):
                     batch_texts = texts[start : start + bs]
-                    enc = _tokenize(tokenizer, batch_texts, config.max_length)
+                    enc = _tokenize(tokenizer, batch_texts, max_length)
                     input_ids = enc["input_ids"].to(device)
                     attn = enc["attention_mask"].to(device)
                     res = model.generate(
-                        input_ids=input_ids, attention_mask=attn, generation_config=gen_cfg
+                        input_ids=input_ids,
+                        attention_mask=attn,
+                        generation_config=exec_cfg,
+                        logits_processor=processors,
                     )
                     prompt_len = input_ids.shape[1]
                     new_tokens = res.sequences[:, prompt_len:]
-                    if len(res.logits) != new_tokens.shape[1]:
-                        raise RuntimeError(
-                            f"generate returned {len(res.logits)} logit steps for "
-                            f"{new_tokens.shape[1]} new tokens"
-                        )
-                    logits = torch.stack(res.logits, dim=1)  # [B * ns, steps, V]
+                    logprobs = recorder.finish(res.sequences, new_tokens.shape[1])
                     for j in range(len(batch_texts)):
                         samples = [
                             _generated_sample(
-                                new_tokens[j * ns + s], logits[j * ns + s], eos_set, tokenizer
+                                new_tokens[j * ns + s], logprobs[j * ns + s], eos_set, tokenizer
                             )
                             for s in range(ns)
                         ]
@@ -552,7 +771,7 @@ def run_inference(
         layer_keys=layer_keys,
         hidden_sizes={k: hidden_sizes[k] for k in capture_keys},
         per_token_input_indices=per_token,
-        warnings=checker.warnings(),
+        warnings=warnings + checker.warnings(),
     )
 
 
@@ -591,11 +810,14 @@ def _seq_cls_scores(row: dict[str, Any], logits: torch.Tensor) -> None:
 
 
 def _generated_sample(
-    tokens: torch.Tensor, logits: torch.Tensor, eos_set: set[int], tokenizer: Any
+    tokens: torch.Tensor, token_logprobs: torch.Tensor, eos_set: set[int], tokenizer: Any
 ) -> tuple[str, list[int], list[float], float, int]:
     """(text, ids, logprobs, mean logprob, n) for one generated sequence.
 
-    Keeps tokens up to and including the first EOS; logprobs are from the raw logits.
+    ``tokens`` [steps] are the new tokens, ``token_logprobs`` [steps] their raw fp32
+    log-probs. Keeps tokens up to and including the first EOS among the *generated*
+    tokens (prompt tokens are never inspected, so a prompt EOS or ``pad == eos`` cannot
+    cut early); everything after it is padding.
     """
     toks = [int(x) for x in tokens.tolist()]
     end = len(toks)
@@ -605,8 +827,7 @@ def _generated_sample(
             break
     toks = toks[:end]
     if end:
-        lp = torch.log_softmax(logits[:end].float(), dim=-1)
-        chosen = lp.gather(1, torch.tensor(toks, device=lp.device).unsqueeze(1)).squeeze(1)
+        chosen = token_logprobs[:end].float()
         lps = [float(x) for x in chosen.tolist()]
         mean = _float(chosen.mean())
     else:

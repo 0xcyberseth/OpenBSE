@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import platform
+import socket
 import sys
 import time
 import warnings
@@ -33,14 +34,24 @@ _CUBLAS_ENV = "CUBLAS_WORKSPACE_CONFIG"
 
 
 def _environment(loaded: LoadedModel, config: RunConfig) -> dict[str, str]:
-    import transformers
+    from importlib import metadata
+
+    def _version(dist: str) -> str:
+        try:
+            return metadata.version(dist)
+        except metadata.PackageNotFoundError:
+            return "not installed"
 
     env = {
         "python": sys.version.split()[0],
         "platform": platform.platform(),
+        "behavior_engine": _version("behavior-engine"),
+        "git_sha": _git_sha(),
         "torch": torch.__version__,
-        "transformers": transformers.__version__,
         "numpy": np.__version__,
+        **{d: _version(d) for d in ("transformers", "tokenizers", "zarr", "pyarrow", "pandas")},
+        "host": socket.gethostname(),
+        "pid": str(os.getpid()),
         "device": str(loaded.device),
         "cuda_available": str(torch.cuda.is_available()),
         "deterministic_algorithms": "true",
@@ -52,6 +63,32 @@ def _environment(loaded: LoadedModel, config: RunConfig) -> dict[str, str]:
     if config.generation.max_new_tokens > 0:
         env["generation_eos_ids"] = ",".join(str(i) for i in _eos_ids(loaded))
     return env
+
+
+def _git_sha() -> str:
+    """Commit of the behavior_engine source tree if it is a git checkout, else ''."""
+    import subprocess
+    from pathlib import Path
+
+    here = Path(__file__).resolve().parent
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(here), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        dirty = subprocess.run(
+            ["git", "-C", str(here), "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip() + ("+dirty" if dirty.stdout.strip() else "")
 
 
 def _ensure_cublas_determinism(device: str) -> None:
@@ -124,6 +161,9 @@ def execute_run(
         created_at=datetime.now(UTC).isoformat(timespec="seconds"),
         environment=_environment(loaded, config),
         status="running",
+        tokenizer_hash=loaded.tokenizer_hash,
+        model_config_hash=loaded.model_config_hash,
+        attn_implementation=loaded.attn_implementation,
     )
     writer = store.create_run(manifest)
     start = time.perf_counter()
@@ -150,5 +190,12 @@ def execute_run(
         raise
     manifest.status = "complete"
     if tracker is not None:
-        tracker.log_run(manifest, {"duration_seconds": float(manifest.duration_seconds or 0.0)})
+        # The run is complete and safely stored; a tracking failure must not hide that.
+        try:
+            tracker.log_run(manifest, {"duration_seconds": float(manifest.duration_seconds or 0.0)})
+        except Exception as track_exc:
+            warnings.warn(
+                f"run {manifest.run_id} is complete but the tracker failed: {track_exc}",
+                stacklevel=2,
+            )
     return manifest.run_id

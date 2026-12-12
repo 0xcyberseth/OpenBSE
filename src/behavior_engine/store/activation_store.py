@@ -14,6 +14,8 @@ complete-looking run with missing data.
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import dataclasses
 import os
 import re
@@ -75,6 +77,17 @@ def _valid_run_id(run_id: Any) -> bool:
 
 def _write_parquet(frame: pd.DataFrame, path: Path) -> None:
     table = pa.Table.from_pandas(frame, preserve_index=False)
+    # from_pandas turns NaN inside list cells into nulls; rebuild list columns so NaN survives.
+    for i, name in enumerate(frame.columns):
+        col = frame[name]
+        if col.dtype == object and any(isinstance(v, list | tuple | np.ndarray) for v in col):
+            try:
+                arr = pa.array(
+                    [v.tolist() if isinstance(v, np.ndarray) else v for v in col], from_pandas=False
+                )
+            except (pa.ArrowException, TypeError, ValueError):
+                continue
+            table = table.set_column(i, table.schema.field(i).with_type(arr.type), arr)
     tmp = path.with_name(path.name + ".tmp")
     try:
         pq.write_table(table, tmp)
@@ -84,8 +97,76 @@ def _write_parquet(frame: pd.DataFrame, path: Path) -> None:
             tmp.unlink()
 
 
+def _is_list_type(t: pa.DataType) -> bool:
+    return pa.types.is_list(t) or pa.types.is_large_list(t) or pa.types.is_fixed_size_list(t)
+
+
 def _read_parquet(path: Path) -> pd.DataFrame:
-    return pq.read_table(path).to_pandas()
+    """Read a parquet file; list-valued columns become object columns of Python lists.
+
+    Nested lists (list of lists) become nested Python lists; null cells stay ``None``.
+    """
+    table = pq.read_table(path)
+    list_cols = [i for i, f in enumerate(table.schema) if _is_list_type(f.type)]
+    if not list_cols:
+        return table.to_pandas()
+    names = table.column_names
+    rest = table.drop_columns([names[i] for i in list_cols])
+    frame = rest.to_pandas()
+    for i in list_cols:
+        values = table.column(i).to_pylist()
+        col = pd.Series(np.empty(len(values), dtype=object), dtype=object)
+        col[:] = values if values else []
+        frame[names[i]] = col
+    return frame[names]
+
+
+def _copy_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    """Deep copy that also copies the Python lists inside object columns."""
+    out = frame.copy(deep=True)
+    for name in out.columns:
+        col = out[name]
+        if col.dtype == object and any(isinstance(v, list) for v in col):
+            out[name] = pd.Series(copy.deepcopy(col.tolist()), index=col.index, dtype=object)
+    return out
+
+
+def _fsync_file(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir(path: Path) -> None:
+    """fsync a directory; silently skipped on platforms that cannot open/sync directories."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        with contextlib.suppress(OSError):
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_run(run_dir: Path) -> None:
+    """Flush parquet files, every zarr store file and the directories to stable storage."""
+    for name in ("probe_items.parquet", "outputs.parquet"):
+        f = run_dir / name
+        if f.is_file():
+            _fsync_file(f)
+    for zname in ("activations.zarr", "per_token.zarr"):
+        zdir = run_dir / zname
+        if not zdir.is_dir():
+            continue
+        for dirpath, _dirs, files in os.walk(zdir):
+            for fn in files:
+                _fsync_file(Path(dirpath) / fn)
+            _fsync_dir(Path(dirpath))
+    _fsync_dir(run_dir)
 
 
 class RunWriterImpl:
@@ -278,6 +359,14 @@ class RunWriterImpl:
         if extra:
             raise StoreError(f"per-token data for layers not in manifest.layer_keys: {extra}")
         expected = sorted(manifest.per_token_input_indices)
+        if expected and not keys:
+            raise StoreError(
+                "manifest.per_token_input_indices is non-empty but no layer keys are captured"
+            )
+        if expected and not self._tokens:
+            raise StoreError(
+                "manifest.per_token_input_indices is non-empty but no per-token data was written"
+            )
         if expected:
             for key in keys:
                 st = self._tokens.get(key)
@@ -312,6 +401,7 @@ class RunWriterImpl:
                 fill_value=0,
                 overwrite=True,
             )
+        _fsync_run(self._dir)
         final = dataclasses.replace(manifest, status="complete", error=None)
         write_manifest(self._dir / "manifest.json", final)
         self._manifest = final
@@ -370,16 +460,16 @@ class RunHandleImpl:
         return self._manifest
 
     def outputs(self) -> pd.DataFrame:
-        """Outputs table (a copy; cached after first read)."""
+        """Outputs table (a copy; cached). List cells are Python lists, not numpy arrays."""
         if self._outputs is None:
             self._outputs = _read_parquet(self._dir / "outputs.parquet")
-        return self._outputs.copy(deep=True)
+        return _copy_frame(self._outputs)
 
     def probe_items(self) -> pd.DataFrame:
         """Probe items table (a copy; cached after first read)."""
         if self._probe is None:
             self._probe = _read_parquet(self._dir / "probe_items.parquet")
-        return self._probe.copy(deep=True)
+        return _copy_frame(self._probe)
 
     def layers(self) -> list[str]:
         """Canonical keys of captured layers in capture order."""

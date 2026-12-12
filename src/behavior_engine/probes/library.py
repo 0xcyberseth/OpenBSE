@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from behavior_engine.core.config import ProbeSetRef, canonical_hash, canonical_json
-from behavior_engine.core.types import ProbeItem, ProbeSet
+from behavior_engine.core.types import PROBE_SET_KINDS, ProbeItem, ProbeSet
 
 FORMAT = "behavior-engine-probeset"
 FORMAT_VERSION = 1
@@ -80,16 +80,8 @@ class ProbeLibrary:
         path = self._path(probe_set.name, probe_set.version)
         content_hash = probe_set.content_hash
         if path.exists() and not overwrite:
-            try:
-                existing = self._read_header_hash(path)
-            except ProbeSetCorruptError:
-                existing = None
-            if existing == content_hash:
-                return path
-            raise ProbeSetExistsError(
-                f"probe set {probe_set.name}@{probe_set.version} already exists with "
-                "different content; versions are immutable (use a new version or overwrite=True)"
-            )
+            self._check_existing_matches(path, probe_set)
+            return path
         header = {
             "format": FORMAT,
             "format_version": FORMAT_VERSION,
@@ -116,14 +108,30 @@ class ProbeLibrary:
             raise
         return path
 
-    @staticmethod
-    def _read_header_hash(path: Path) -> str | None:
+    def _check_existing_matches(self, path: Path, probe_set: ProbeSet) -> None:
+        """Raise ``ProbeSetExistsError`` unless the stored file is intact and identical."""
+        label = f"probe set {probe_set.name}@{probe_set.version}"
         try:
-            with open(path, encoding="utf-8", newline="") as fh:
-                header = json.loads(fh.readline())
-            return header.get("content_hash")
-        except (OSError, ValueError, AttributeError) as e:
-            raise ProbeSetCorruptError(f"unreadable header in {path}: {e}") from e
+            existing = self.load(probe_set.name, probe_set.version)
+        except ProbeSetCorruptError as e:
+            raise ProbeSetExistsError(
+                f"{label} already exists but the stored file is corrupt ({e}); "
+                "use overwrite=True to repair it"
+            ) from e
+        diffs = [
+            field
+            for field in ("kind", "description", "content_hash")
+            if getattr(existing, field) != getattr(probe_set, field)
+        ]
+        if not diffs and [it.to_dict() for it in existing.items] != [
+            it.to_dict() for it in probe_set.items
+        ]:
+            diffs.append("items")
+        if diffs:
+            raise ProbeSetExistsError(
+                f"{label} already exists with different {', '.join(diffs)}; versions are "
+                "immutable (use a new version or overwrite=True)"
+            )
 
     def load(self, name: str, version: str) -> ProbeSet:
         """Load and verify a probe set."""
@@ -223,6 +231,11 @@ class ProbeLibrary:
         return out
 
 
+def _check_kind(kind: Any) -> None:
+    if kind not in PROBE_SET_KINDS:
+        raise ValueError(f"invalid probe-set kind {kind!r}; must be one of {PROBE_SET_KINDS}")
+
+
 def from_records(
     name: str,
     version: str,
@@ -239,6 +252,7 @@ def from_records(
     Records without an id get ``item-<12 hex of sha256(text)>``; duplicate texts then
     raise ``ValueError``.
     """
+    _check_kind(kind)
     items: list[ProbeItem] = []
     seen: set[str] = set()
     for n, rec in enumerate(records):
@@ -265,6 +279,7 @@ def from_records(
 
 def from_jsonl(path: str | Path, name: str, version: str, **kwargs: Any) -> ProbeSet:
     """Build a ``ProbeSet`` from a JSON-lines file (see ``from_records`` for kwargs)."""
+    _check_kind(kwargs.get("kind", "other"))
     records = []
     with open(path, encoding="utf-8") as fh:
         for line in fh:
@@ -281,6 +296,7 @@ def from_csv(path: str | Path, name: str, version: str, **kwargs: Any) -> ProbeS
     """
     import pandas as pd
 
+    _check_kind(kwargs.get("kind", "other"))
     label_field = kwargs.get("label_field", "label")
     df = pd.read_csv(path, dtype=str, keep_default_na=False, encoding="utf-8")
     records: list[dict[str, Any]] = df.to_dict(orient="records")
@@ -316,7 +332,7 @@ def make_minimal_pairs(
             pair_id = f"{base.id}::{attribute}::{original}"
             swapped = pattern.sub(lambda _m, r=replacement: r, base.text)
             for variant, text, value in (("a", base.text, original), ("b", swapped, replacement)):
-                meta = dict(base.metadata)
+                meta = {k: v for k, v in base.metadata.items()}  # thawed copy; items are frozen
                 meta.update(pair_id=pair_id, variant=variant, attribute=attribute, value=value)
                 items.append(
                     ProbeItem(

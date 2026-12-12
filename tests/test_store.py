@@ -536,3 +536,138 @@ def test_delete_run(store):
     with pytest.raises(RunNotFoundError):
         store.delete_run("r1")
     store.create_run(make_manifest())  # id reusable after delete
+
+
+# --- review fixes: per-token validation, python lists, durability ----------------
+
+
+def test_finalize_per_token_indices_without_layer_keys(store):
+    m = dataclasses.replace(make_manifest(per_token=[0]), layer_keys={}, hidden_sizes={})
+    w = store.create_run(m)
+    w.write_probe_items(probe_frame())
+    w.write_outputs(outputs_frame())
+    with pytest.raises(StoreError, match="no layer keys"):
+        w.finalize(m)
+    assert_running(store)
+
+
+def test_finalize_per_token_indices_without_data(store):
+    m = make_manifest(per_token=[0])
+    w = store.create_run(m)
+    fill(w, m, np.random.default_rng(0))
+    w.write_probe_items(probe_frame())
+    w.write_outputs(outputs_frame())
+    with pytest.raises(StoreError, match="no per-token data"):
+        w.finalize(m)
+    assert_running(store)
+
+
+def test_outputs_list_cells_are_python_lists(store):
+    m = make_manifest()
+    w = store.create_run(m)
+    fill(w, m, np.random.default_rng(0))
+    w.write_probe_items(probe_frame())
+    frame = pd.DataFrame(
+        {
+            "input_index": range(N),
+            "ints": [[i, i + 1] for i in range(N)],
+            "floats": [[0.5 * i, float("nan")] if i != 1 else None for i in range(N)],
+            "nested": [[[i], [i, 2]] for i in range(N)],
+            "x": [float(i) for i in range(N)],
+            "s": [None if i == 1 else "a" for i in range(N)],
+        }
+    )
+    w.write_outputs(frame)
+    w.finalize(m)
+    h = store.open("r1")
+    for out in (h.outputs(), h.probe_items().assign(**{})):
+        for col in out.columns:
+            assert not any(isinstance(v, np.ndarray) for v in out[col])
+    out = h.outputs()
+    assert out["ints"][2] == [2, 3] and type(out["ints"][2]) is list
+    assert all(type(v) is int for v in out["ints"][2])
+    assert out["floats"][1] is None
+    assert out["floats"][3][0] == 1.5 and np.isnan(out["floats"][3][1])
+    assert out["nested"][2] == [[2], [2, 2]] and type(out["nested"][2][0]) is list
+    assert out["x"][3] == 3.0 and pd.isna(out["s"][1])
+    # mutating a returned frame must not leak into the cache
+    out["ints"][0].append(99)
+    assert h.outputs()["ints"][0] == [0, 1]
+
+
+def test_list_conversion_is_fast(store):
+    m = make_manifest()
+    w = store.create_run(m)
+    fill(w, m, np.random.default_rng(0))
+    w.write_probe_items(probe_frame())
+    n = N
+    big = pd.DataFrame({"input_index": range(n)})
+    w.write_outputs(big)
+    w.finalize(m)
+    from behavior_engine.store.activation_store import _read_parquet, _write_parquet
+
+    rows = 10_000
+    frame = pd.DataFrame(
+        {"input_index": range(rows), "ids": [list(range(20)) for _ in range(rows)]}
+    )
+    path = store.root / "big.parquet"
+    _write_parquet(frame, path)
+    import time
+
+    t = time.perf_counter()
+    back = _read_parquet(path)
+    assert time.perf_counter() - t < 1.0
+    assert back["ids"][5] == list(range(20)) and len(back) == rows
+
+
+def test_finalize_fsyncs_data_and_directories(store, monkeypatch):
+    import os
+
+    m, w, _ = complete_run(store, per_token=[0])
+    w.write_per_token("hs_012", 0, np.ones((2, H), np.float32))
+    w.write_per_token("mod_blk.0", 0, np.ones((2, H + 2), np.float32))
+    calls = []
+    real = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (calls.append(fd), real(fd))[1])
+    before_manifest = None
+    w.finalize(m)
+    assert len(calls) > 6  # parquet x2, zarr files, dirs, manifest
+    assert store.open("r1").manifest.status == "complete"
+    assert before_manifest is None
+
+
+def test_fsync_dir_tolerates_unsupported_platform(store, monkeypatch):
+    import os
+
+    real_fsync = os.fsync
+
+    def fsync(fd):
+        import stat
+
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("not supported")
+        real_fsync(fd)
+
+    m, w, _ = complete_run(store)
+    monkeypatch.setattr(os, "fsync", fsync)
+    w.finalize(m)
+    assert store.open("r1").manifest.status == "complete"
+
+
+def test_manifest_new_fields_roundtrip_and_old_manifests_load(tmp_path):
+    m = dataclasses.replace(
+        make_manifest(),
+        tokenizer_hash="t" * 8,
+        model_config_hash="c" * 8,
+        attn_implementation="eager",
+    )
+    p = tmp_path / "m.json"
+    write_manifest(p, m)
+    back = read_manifest(p)
+    assert back == m and back.attn_implementation == "eager"
+    d = manifest_to_dict(make_manifest())
+    for k in ("tokenizer_hash", "model_config_hash", "attn_implementation"):
+        d.pop(k)
+    old = manifest_from_dict(d)
+    assert old.tokenizer_hash is None and old.model_config_hash is None
+    assert old.attn_implementation is None

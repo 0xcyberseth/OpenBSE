@@ -49,6 +49,44 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
+_GENERATION_KEYS = ("do_sample", "temperature", "top_p", "top_k", "num_samples", "max_new_tokens")
+
+
+def _identity_fields(manifest: RunManifest) -> dict[str, Any]:
+    """Failure, warning and model-identity fields shared by all backends (missing -> None)."""
+    return {
+        "error": getattr(manifest, "error", None),
+        "warnings": list(getattr(manifest, "warnings", None) or []),
+        "tokenizer_hash": getattr(manifest, "tokenizer_hash", None),
+        "model_config_hash": getattr(manifest, "model_config_hash", None),
+        "attn_implementation": getattr(manifest, "attn_implementation", None),
+    }
+
+
+def _generation_fields(manifest: RunManifest) -> dict[str, Any]:
+    """Generation settings from ``manifest.config["generation"]`` (missing keys -> None)."""
+    gen = manifest.config.get("generation")
+    gen = gen if isinstance(gen, Mapping) else {}
+    return {k: gen.get(k) for k in _GENERATION_KEYS}
+
+
+def _failure_record(config_dict: dict, error: str) -> dict[str, Any]:
+    """Entry for a failure that happened before any run (and manifest) existed."""
+    from ..core import canonical_hash
+
+    try:
+        config_hash: str | None = canonical_hash(config_dict)
+    except Exception:
+        config_hash = None
+    return {
+        "run_id": None,
+        "status": "failed_before_run",
+        "config_hash": config_hash,
+        "error": error,
+        "logged_at": _utc_now_iso(),
+    }
+
+
 class LocalJsonlTracker:
     """Append one JSON object per run to a JSONL file.
 
@@ -80,8 +118,18 @@ class LocalJsonlTracker:
             "environment": dict(manifest.environment),
             "metrics": _validate_metrics(metrics),
             "logged_at": _utc_now_iso(),
+            **_identity_fields(manifest),
+            "generation": _generation_fields(manifest),
         }
         line = json.dumps(record, sort_keys=True, allow_nan=False) + "\n"
+        self._append(line)
+
+    def log_failure(self, config_dict: dict, error: str) -> None:
+        """Append a ``failed_before_run`` entry (``run_id`` None) for a failure with no manifest."""
+        record = _failure_record(config_dict, error)
+        self._append(json.dumps(record, sort_keys=True, allow_nan=False) + "\n")
+
+    def _append(self, line: str) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as fh:
             fh.write(line)
@@ -153,14 +201,33 @@ class MlflowTracker:
             "probe_set_version": manifest.probe_set_version,
             "probe_set_hash": manifest.probe_set_hash,
             "seed": manifest.config.get("seed"),
+            "tokenizer_hash": getattr(manifest, "tokenizer_hash", None),
+            "model_config_hash": getattr(manifest, "model_config_hash", None),
+            "attn_implementation": getattr(manifest, "attn_implementation", None),
+            **{f"generation.{k}": v for k, v in _generation_fields(manifest).items()},
+        }
+        warnings = list(getattr(manifest, "warnings", None) or [])
+        tags = {
+            "status": manifest.status,
+            "run_id": manifest.run_id,
+            "error": getattr(manifest, "error", None) or "",
+            "warnings": json.dumps(warnings),
         }
         mlflow = self._mlflow
         with mlflow.start_run(run_name=manifest.run_id):
             mlflow.log_params({k: "" if v is None else str(v) for k, v in params.items()})
-            mlflow.set_tags({"status": manifest.status, "run_id": manifest.run_id})
+            mlflow.set_tags(tags)
             if clean:
                 mlflow.log_metrics(clean)
             mlflow.log_dict(asdict(manifest), "manifest.json")
+
+    def log_failure(self, config_dict: dict, error: str) -> None:
+        """Log a ``failed_before_run`` MLflow run (no run id) for a failure with no manifest."""
+        record = _failure_record(config_dict, error)
+        mlflow = self._mlflow
+        with mlflow.start_run(run_name="failed_before_run"):
+            mlflow.log_params({"config_hash": record["config_hash"] or ""})
+            mlflow.set_tags({"status": record["status"], "error": error, "run_id": ""})
 
     def list_runs(self) -> list[dict[str, Any]]:
         """Return the experiment's runs as a list of row dicts (``mlflow.search_runs``)."""
@@ -172,6 +239,9 @@ class NullTracker:
     """Tracker that discards everything. Used when tracking is disabled."""
 
     def log_run(self, manifest: RunManifest, metrics: dict[str, float] | None = None) -> None:
+        """Do nothing."""
+
+    def log_failure(self, config_dict: dict, error: str) -> None:
         """Do nothing."""
 
     def list_runs(self) -> list[dict[str, Any]]:

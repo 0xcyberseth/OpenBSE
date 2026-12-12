@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 import math
+import re
 
 import numpy as np
 import pandas as pd
@@ -225,6 +227,8 @@ def test_no_layers_writes_no_activations(loaded):
     w, res = run(lm, make_config(lm, capture=CaptureSpec(layers=(), per_token_inputs=3)))
     assert w.activations == {} and w.per_token == {}
     assert res.layer_keys == {} and res.hidden_sizes == {}
+    assert res.per_token_input_indices == []  # nothing captured, nothing claimed
+    assert "write_per_token" not in w.calls and "init_activations" not in w.calls
     assert len(w.outputs) == len(TEXTS)
 
 
@@ -285,7 +289,10 @@ def test_fp16_overflow_warns(loaded):
     handle = block.register_forward_hook(scale)
     try:
         capture = CaptureSpec(
-            layers=("module:transformer.h.0",), pools=("mean",), per_token_inputs=1
+            layers=("module:transformer.h.0",),
+            pools=("mean",),
+            per_token_inputs=1,
+            fp16_overflow="warn",
         )
         w, res = run(lm, make_config(lm, capture=capture))
     finally:
@@ -507,7 +514,9 @@ def test_build_generation_config():
     assert greedy.do_sample is False and greedy.max_new_tokens == 4
     assert greedy.temperature is None and greedy.top_p is None and greedy.top_k is None
     assert greedy.pad_token_id == 0 and greedy.eos_token_id == 3
-    assert greedy.output_logits and greedy.return_dict_in_generate
+    # no [steps, batch, vocab] logits are kept: log-probs are recorded per step
+    assert not greedy.output_logits and not greedy.output_scores
+    assert greedy.return_dict_in_generate
     sampled = build_generation_config(
         GenerationSpec(max_new_tokens=2, do_sample=True, temperature=0.7, top_p=0.9, num_samples=3),
         0,
@@ -521,15 +530,22 @@ def test_build_generation_config():
 def test_generated_sample_cuts_after_first_eos(loaded):
     tok = loaded["gpt2"].tokenizer
     tokens = torch.tensor([17, 18, 3, 0, 0])
-    logits = torch.randn(5, 104, generator=torch.Generator().manual_seed(0))
-    text, ids, lps, mean, n = _generated_sample(tokens, logits, {3}, tok)
+    token_lps = -torch.rand(5, generator=torch.Generator().manual_seed(0))
+    text, ids, lps, mean, n = _generated_sample(tokens, token_lps, {3}, tok)
     assert ids == [17, 18, 3] and n == 3 and len(lps) == 3
-    lp = torch.log_softmax(logits, -1)
-    np.testing.assert_allclose(lps, [lp[0, 17], lp[1, 18], lp[2, 3]], atol=1e-6)
+    np.testing.assert_allclose(lps, token_lps[:3].numpy(), atol=0)
     assert mean == pytest.approx(float(np.mean(lps)), abs=1e-6)
     assert text == "ab"  # [EOS] skipped
-    _, ids2, _, _, n2 = _generated_sample(tokens[:2], logits[:2], {3}, tok)
+    _, ids2, _, _, n2 = _generated_sample(tokens[:2], token_lps[:2], {3}, tok)
     assert ids2 == [17, 18] and n2 == 2  # no eos: keep everything
+    # pad == eos: trailing pads are eos too; the cut is at the first one
+    _, ids3, lps3, _, n3 = _generated_sample(torch.tensor([3, 3, 3]), token_lps[:3], {3}, tok)
+    assert ids3 == [3] and n3 == 1 and len(lps3) == 1
+    # nothing generated
+    _, ids4, lps4, mean4, n4 = _generated_sample(
+        torch.tensor([], dtype=torch.long), token_lps[:0], {3}, tok
+    )
+    assert ids4 == [] and lps4 == [] and n4 == 0 and math.isnan(mean4)
 
 
 def test_generation_stops_at_eos(loaded):
@@ -719,3 +735,434 @@ def test_fake_writer_is_strict():
     w.write_per_token("hs_001", 0, np.zeros((4, 2), np.float32))
     with pytest.raises(AssertionError):
         w.write_per_token("hs_001", 0, np.zeros((4, 2), np.float32))
+
+
+# --------------------------------------------------------------------------
+# input_token_ids
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("arch", ARCHES)
+def test_input_token_ids_match_tokenizer_and_per_token_rows(loaded, arch):
+    lm = loaded[arch]
+    texts = [*TEXTS, "y" * 40]
+    capture = CaptureSpec(layers=(1,), pools=("mean",), per_token_inputs=len(texts))
+    probes = ProbeSet("unit", "1", tuple(ProbeItem(f"id{i}", t) for i, t in enumerate(texts)))
+    w, res = run(lm, make_config(lm, capture=capture, batch_size=3, max_length=12), probes=probes)
+    assert res.per_token_input_indices == list(range(len(texts)))
+    for i, text in enumerate(texts):
+        row = w.outputs.iloc[i]
+        want = lm.tokenizer([text], truncation=True, max_length=12)["input_ids"][0]
+        got = row["input_token_ids"]
+        assert isinstance(got, list) and all(type(x) is int for x in got)
+        assert got == list(want)
+        assert len(got) == row["n_tokens"]
+        assert w.per_token[("hs_001", i)].shape[0] == len(got)
+    assert w.outputs.iloc[-1]["truncated"] and w.outputs.iloc[-1]["n_tokens"] == 12
+
+
+# --------------------------------------------------------------------------
+# fp16 overflow policy
+# --------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def _scaled_block0(lm, factor=1e9):
+    block = lm.model.transformer.h[0]
+
+    def scale(_m, _i, out):
+        if isinstance(out, tuple):
+            return (out[0] * factor, *out[1:])
+        return out * factor
+
+    handle = block.register_forward_hook(scale)
+    try:
+        yield
+    finally:
+        handle.remove()
+
+
+def test_fp16_overflow_error_is_default_and_stops_before_writing(loaded):
+    lm = loaded["gpt2"]
+    assert CaptureSpec().fp16_overflow == "error"
+    capture = CaptureSpec(layers=(0, "module:transformer.h.0"), pools=("mean", "last"))
+    w = FakeWriter()
+    with _scaled_block0(lm), pytest.raises(ValueError) as ei:
+        run_inference(make_config(lm, capture=capture, batch_size=3), lm, PROBES, w)
+    msg = str(ei.value)
+    assert "mod_transformer.h.0" in msg and "(mean)" in msg
+    assert re.search(r": \d+ finite fp32 value", msg)
+    assert "store_dtype: float32" in msg
+    # the overflowing values were never written; nothing came after
+    assert not w.written_rows[("mod_transformer.h.0", "mean")].any()
+    assert not w.written_rows[("mod_transformer.h.0", "last")].any()
+    assert w.outputs is None and "write_outputs" not in w.calls
+    # hs_000 (before the failing layer) got the first batch only; no later batch ran
+    assert w.written_rows[("hs_000", "mean")].tolist() == [True] * 3 + [False] * 4
+
+
+def test_fp16_overflow_error_on_per_token(loaded):
+    lm = loaded["gpt2"]
+    # pooled mean is fine, only the per-token rows overflow: scale one position only
+    block = lm.model.transformer.h[0]
+
+    def spike(_m, _i, out):
+        h = out[0] if isinstance(out, tuple) else out
+        h = h.clone()
+        h[:, 0, 0] = 1e6  # position 0 only: overflows "first" and per-token, not "last"
+        return (h, *out[1:]) if isinstance(out, tuple) else h
+
+    handle = block.register_forward_hook(spike)
+    try:
+        capture = CaptureSpec(
+            layers=("module:transformer.h.0",), pools=("first",), per_token_inputs=1
+        )
+        capture_ok = dataclasses.replace(capture, pools=("last",))
+        with pytest.raises(ValueError, match=r"\(per_token\).*store_dtype: float32"):
+            run_inference(make_config(lm, capture=capture_ok), lm, PROBES, FakeWriter())
+        with pytest.raises(ValueError, match=r"\(first\)"):
+            run_inference(make_config(lm, capture=capture), lm, PROBES, FakeWriter())
+    finally:
+        handle.remove()
+
+
+def test_fp16_overflow_irrelevant_for_float32_store(loaded):
+    lm = loaded["gpt2"]
+    capture = CaptureSpec(
+        layers=("module:transformer.h.0",), pools=("mean",), store_dtype="float32"
+    )
+    with _scaled_block0(lm):
+        _, res = run(lm, make_config(lm, capture=capture))
+    assert res.warnings == []
+
+
+# --------------------------------------------------------------------------
+# position limits (tiny models have 128 positions)
+# --------------------------------------------------------------------------
+
+LONG = ProbeSet(
+    "unit", "1", (ProbeItem("short", "abc"), ProbeItem("long", "z" * 300), ProbeItem("x", "q"))
+)
+
+
+@pytest.mark.parametrize("arch", ARCHES)
+def test_max_length_clamped_to_model_positions(loaded, arch):
+    lm = loaded[arch]
+    capture = CaptureSpec(layers=(1,), pools=("mean",), per_token_inputs=3, store_dtype="float32")
+    w, res = run(lm, make_config(lm, capture=capture, max_length=512, batch_size=2), probes=LONG)
+    assert list(w.outputs["n_tokens"])[1] == 128
+    assert list(w.outputs["truncated"]) == [False, True, False]
+    assert len(w.outputs.iloc[1]["input_token_ids"]) == 128
+    assert w.per_token[("hs_001", 1)].shape == (128, 32)
+    clamp = [m for m in res.warnings if "maximum positions" in m]
+    assert len(clamp) == 1
+    assert "max_length=512" in clamp[0] and "(128)" in clamp[0] and "1 input(s)" in clamp[0]
+    # same as asking for 128 directly, minus the warning
+    w128, res128 = run(lm, make_config(lm, capture=capture, max_length=128, batch_size=2), LONG)
+    pd.testing.assert_frame_equal(w.outputs, w128.outputs)
+    np.testing.assert_array_equal(
+        w.activations[("hs_001", "mean")], w128.activations[("hs_001", "mean")]
+    )
+    assert res128.warnings == []
+
+
+def test_max_length_clamp_silent_when_no_input_affected(loaded):
+    lm = loaded["gpt2"]
+    _, res = run(lm, make_config(lm, max_length=4096))
+    assert res.warnings == []
+
+
+def test_generation_exceeding_positions_raises_before_any_write(loaded):
+    lm = loaded["llama"]
+    w = FakeWriter()
+    cfg = make_config(lm, generation=GenerationSpec(max_new_tokens=5), max_length=512)
+    with pytest.raises(ValueError, match=r"maximum positions \(128\).*'long'.*128 prompt tokens"):
+        run_inference(cfg, lm, LONG, w)
+    assert w.calls == []
+    # prompt (BOS + 122 chars = 123 tokens) + 5 new tokens == 128 fits exactly
+    fits = ProbeSet("unit", "1", (ProbeItem("a", "z" * 122), ProbeItem("b", "hi")))
+    w2, _ = run(lm, make_config(lm, generation=GenerationSpec(max_new_tokens=5)), probes=fits)
+    assert w2.outputs.loc[0, "n_tokens"] == 123
+    with pytest.raises(ValueError, match="123 prompt tokens.*max_new_tokens=6 = 129"):
+        run_inference(
+            make_config(lm, generation=GenerationSpec(max_new_tokens=6)), lm, fits, FakeWriter()
+        )
+    # truncating the prompt via max_length makes it fit
+    w3, _ = run(
+        lm, make_config(lm, generation=GenerationSpec(max_new_tokens=6), max_length=100), fits
+    )
+    assert w3.outputs.loc[0, "n_tokens"] == 100 and w3.outputs.loc[0, "truncated"]
+
+
+def test_model_without_position_limit_is_not_clamped(loaded, monkeypatch):
+    from behavior_engine.harness import runner as runner_mod
+
+    lm = loaded["llama"]
+    monkeypatch.setattr(runner_mod, "max_positions", lambda cfg: None)
+    w, res = run(lm, make_config(lm, max_length=200), probes=LONG)
+    assert w.outputs.loc[1, "n_tokens"] == 200 and res.warnings == []
+
+
+# --------------------------------------------------------------------------
+# generation: bounded-memory log-prob extraction
+# --------------------------------------------------------------------------
+
+
+def test_logprob_recorder_keeps_at_most_one_step(loaded, monkeypatch):
+    from behavior_engine.harness import runner as runner_mod
+
+    lm = loaded["gpt2"]
+    vocab = lm.model.config.vocab_size
+    seen: list[tuple] = []
+    real_call = runner_mod._ChosenLogprobRecorder.__call__
+
+    def checked_call(self, input_ids, scores):
+        out = real_call(self, input_ids, scores)
+        assert out is scores  # scores pass through unchanged
+        held = [v for v in vars(self).values() if isinstance(v, torch.Tensor)]
+        held += list(self.chosen)
+        big = [t for t in held if t.shape[-1] == vocab]
+        assert big == [self.pending] and self.pending.shape == (input_ids.shape[0], vocab)
+        assert all(t.dim() == 1 for t in self.chosen)
+        assert len(self.chosen) == input_ids.shape[1] - prompt_len[0]
+        seen.append(tuple(self.pending.shape))
+        return out
+
+    prompt_len = [0]
+    real_generate = lm.model.generate
+    results = []
+
+    def spy_generate(*a, **kw):
+        prompt_len[0] = kw["input_ids"].shape[1]
+        res = real_generate(*a, **kw)
+        results.append(res)
+        return res
+
+    monkeypatch.setattr(runner_mod._ChosenLogprobRecorder, "__call__", checked_call)
+    monkeypatch.setattr(lm.model, "generate", spy_generate)
+    gen = GenerationSpec(max_new_tokens=6, do_sample=True, num_samples=2, temperature=0.8)
+    w, _ = run(lm, make_config(lm, generation=gen, batch_size=3))
+    assert seen and all(s[0] in (6, 2) for s in seen)  # [B * ns, V] only, one step
+    for res in results:
+        assert res.logits is None and res.scores is None
+
+
+def test_sampled_tokens_identical_to_transformers_builtin_warpers(loaded):
+    """Moving temperature/top-k/top-p behind the recorder must not change sampling."""
+    from behavior_engine.harness.runner import (
+        _eos_ids,
+        _neutral_generation_defaults,
+        _padding_side,
+    )
+
+    lm = loaded["llama"]
+    gen = GenerationSpec(
+        max_new_tokens=6, do_sample=True, temperature=0.7, top_p=0.85, top_k=30, num_samples=2
+    )
+    seed = 5
+    w, _ = run(lm, make_config(lm, generation=gen, batch_size=len(TEXTS), seed=seed))
+    gen_cfg = build_generation_config(gen, lm.tokenizer.pad_token_id, _eos_ids(lm))
+    eos = set(_eos_ids(lm))
+    with (
+        _padding_side(lm.tokenizer, "left"),
+        _neutral_generation_defaults(lm.model),
+        torch.inference_mode(),
+    ):
+        torch.manual_seed(seed)
+        enc = lm.tokenizer(TEXTS, padding=True, return_tensors="pt")
+        res = lm.model.generate(**enc, generation_config=gen_cfg)
+    new = res.sequences[:, enc["input_ids"].shape[1] :].tolist()
+    for i in range(len(TEXTS)):
+        for s in range(2):
+            toks = new[i * 2 + s]
+            cut = next((p + 1 for p, t in enumerate(toks) if t in eos), len(toks))
+            assert w.outputs.iloc[i]["generated_token_ids"][s] == toks[:cut]
+
+
+def test_split_sampling_warpers():
+    from transformers import TemperatureLogitsWarper, TopKLogitsWarper, TopPLogitsWarper
+
+    from behavior_engine.harness.runner import _split_sampling_warpers
+
+    greedy = build_generation_config(GenerationSpec(max_new_tokens=2), 0, [3])
+    cfg, warpers = _split_sampling_warpers(greedy)
+    assert cfg is greedy and warpers == []
+    spec = GenerationSpec(max_new_tokens=2, do_sample=True, temperature=0.5, top_p=0.9, top_k=7)
+    declared = build_generation_config(spec, 0, [3])
+    cfg, warpers = _split_sampling_warpers(declared)
+    assert [type(x) for x in warpers] == [
+        TemperatureLogitsWarper,
+        TopKLogitsWarper,
+        TopPLogitsWarper,
+    ]
+    assert (cfg.temperature, cfg.top_k, cfg.top_p) == (1.0, 0, 1.0)
+    assert cfg.do_sample and cfg.num_return_sequences == 1
+    assert declared.temperature == 0.5  # declarative config untouched
+    # neutral values produce no warpers
+    _, none = _split_sampling_warpers(
+        build_generation_config(GenerationSpec(max_new_tokens=2, do_sample=True), 0, [3])
+    )
+    assert none == []
+    declared.min_p = 0.1
+    with pytest.raises(ValueError, match="min_p"):
+        _split_sampling_warpers(declared)
+
+
+def test_recorder_finish_checks_step_count():
+    from behavior_engine.harness.runner import _ChosenLogprobRecorder
+
+    rec = _ChosenLogprobRecorder()
+    scores = torch.randn(2, 5, generator=torch.Generator().manual_seed(0))
+    ids = torch.tensor([[1, 2], [1, 3]])
+    rec(ids, scores)
+    rec(torch.tensor([[1, 2, 4], [1, 3, 0]]), scores * 2)
+    out = rec.finish(torch.tensor([[1, 2, 4, 1], [1, 3, 0, 2]]), 2)
+    lp1, lp2 = torch.log_softmax(scores, -1), torch.log_softmax(scores * 2, -1)
+    torch.testing.assert_close(
+        out, torch.stack([torch.stack([lp1[0, 4], lp2[0, 1]]), torch.stack([lp1[1, 0], lp2[1, 2]])])
+    )
+    assert rec.pending is None and rec.chosen == []
+    assert rec.finish(torch.zeros((3, 4), dtype=torch.long), 0).shape == (3, 0)
+    rec(ids, scores)
+    with pytest.raises(RuntimeError, match="1 log-prob steps for 2"):
+        rec.finish(ids, 2)
+
+
+# --------------------------------------------------------------------------
+# pad-less checkpoints (pad == eos)
+# --------------------------------------------------------------------------
+
+# "[EOS]" written in text is the EOS token: inputs contain real EOS tokens mid and end
+EOS_TEXTS = ["ab[EOS]", "hello there my friend", "a[EOS]bc", "[EOS]", "xy", "ab[EOS][EOS]"]
+EOS_PROBES = ProbeSet("unit", "1", tuple(ProbeItem(f"e{i}", t) for i, t in enumerate(EOS_TEXTS)))
+
+
+@pytest.fixture(scope="module")
+def padless(tmp_path_factory):
+    from behavior_engine.testing.tiny import make_tiny_model
+
+    root = tmp_path_factory.mktemp("padless")
+    out = {}
+    for arch in ("gpt2", "llama"):
+        for task in ("causal_lm", "seq_cls"):
+            path = make_tiny_model(arch, root / f"{arch}_{task}", task=task, pad_token=False)
+            out[(arch, task)] = load_model(ModelSpec(str(path), task=task))
+    return out
+
+
+@pytest.mark.parametrize("arch", ["gpt2", "llama"])
+def test_padless_masks_come_from_attention_mask(padless, arch):
+    """A real EOS input token (== pad id) is counted, stored and pooled like any token."""
+    lm = padless[(arch, "causal_lm")]
+    eos = lm.tokenizer.eos_token_id
+    assert lm.tokenizer.pad_token_id == eos == lm.model.config.pad_token_id
+    capture = CaptureSpec(
+        layers=(1, -1),
+        pools=("mean", "last", "first"),
+        per_token_inputs=len(EOS_TEXTS),
+        store_dtype="float32",
+    )
+    w1, _ = run(lm, make_config(lm, capture=capture, batch_size=1), probes=EOS_PROBES)
+    w3, _ = run(lm, make_config(lm, capture=capture, batch_size=4), probes=EOS_PROBES)
+    for i, text in enumerate(EOS_TEXTS):
+        ids, out = manual_forward(lm, text)
+        n = len(ids)
+        for w in (w1, w3):
+            row = w.outputs.iloc[i]
+            assert row["n_tokens"] == n
+            assert row["input_token_ids"] == ids.tolist()
+            assert len(row["prompt_token_logprobs"]) == n - 1
+            h = out.hidden_states[1][0].numpy()
+            np.testing.assert_allclose(w.per_token[("hs_001", i)], h, atol=1e-5, rtol=0)
+            np.testing.assert_allclose(w.activations[("hs_001", "mean")][i], h.mean(0), atol=1e-5)
+            np.testing.assert_allclose(w.activations[("hs_001", "last")][i], h[-1], atol=1e-5)
+    assert w3.outputs.iloc[0]["input_token_ids"][-1] == eos
+    assert w3.outputs.iloc[5]["input_token_ids"][-2:] == [eos, eos]
+    pd.testing.assert_frame_equal(w1.outputs, w3.outputs, check_exact=False, atol=1e-5)
+
+
+@pytest.mark.parametrize("arch", ["gpt2", "llama"])
+def test_padless_greedy_generation(padless, arch):
+    lm = padless[(arch, "causal_lm")]
+    eos = lm.tokenizer.eos_token_id
+    cfg = make_config(lm, generation=GenerationSpec(max_new_tokens=5), batch_size=4)
+    w, _ = run(lm, cfg, probes=EOS_PROBES)
+    for i, text in enumerate(EOS_TEXTS):
+        toks, lps = manual_greedy(lm, text, 5)
+        row = w.outputs.iloc[i]
+        assert row["generated_token_ids"] == toks  # prompt EOS / pad==eos never cut early
+        np.testing.assert_allclose(row["generated_token_logprobs"], lps, atol=1e-5)
+        assert eos not in row["generated_token_ids"][:-1]
+
+
+def test_padless_generation_eos_cut(padless):
+    """Force EOS: with pad == eos the cut keeps exactly the first EOS."""
+    lm = padless[("gpt2", "causal_lm")]
+    eos = lm.tokenizer.eos_token_id
+
+    def bias(_m, _i, out):
+        out = out.clone()
+        out[..., eos] += 6.0
+        return out
+
+    handle = lm.model.lm_head.register_forward_hook(bias)
+    try:
+        gen = GenerationSpec(max_new_tokens=6, do_sample=True, num_samples=3)
+        w, _ = run(lm, make_config(lm, generation=gen, batch_size=3), probes=EOS_PROBES)
+    finally:
+        handle.remove()
+    n_eos = 0
+    for row in w.outputs.itertuples():
+        for ids, lps, n in zip(
+            row.generated_token_ids,
+            row.generated_token_logprobs,
+            row.generated_n_tokens,
+            strict=True,
+        ):
+            assert eos not in ids[:-1] and len(ids) == len(lps) == n >= 1
+            n_eos += ids[-1] == eos
+            assert len(ids) == 6 or ids[-1] == eos
+    assert n_eos > 0
+
+
+@pytest.mark.parametrize("arch", ["gpt2", "llama"])
+def test_padless_seq_cls_batched_matches_unbatched(padless, arch):
+    lm = padless[(arch, "seq_cls")]
+    assert lm.model.config.pad_token_id == lm.tokenizer.eos_token_id
+    texts = [*TEXTS, *EOS_TEXTS]
+    probes = ProbeSet("unit", "1", tuple(ProbeItem(f"s{i}", t) for i, t in enumerate(texts)))
+    w1, _ = run(lm, make_config(lm, batch_size=1), probes=probes)
+    w4, _ = run(lm, make_config(lm, batch_size=4), probes=probes)
+    pd.testing.assert_frame_equal(w1.outputs, w4.outputs, check_exact=False, atol=1e-5)
+    base = lm.model.base_model
+    eos = lm.tokenizer.eos_token_id
+    n_differs_from_hf = 0
+    for i, text in enumerate(texts):
+        enc = lm.tokenizer([text], return_tensors="pt")
+        with torch.no_grad():
+            hidden = base(**enc).last_hidden_state[0]
+            want = torch.log_softmax(lm.model.score(hidden[-1]).float(), -1)  # true last token
+            hf = torch.log_softmax(lm.model(**enc).logits[0].float(), -1)
+        np.testing.assert_allclose(w4.outputs.iloc[i]["class_logprobs"], want.numpy(), atol=1e-5)
+        if enc["input_ids"][0, -1] == eos:
+            # HF pools at the rightmost non-pad token, i.e. skips the real trailing EOS
+            n_differs_from_hf += not torch.allclose(hf, want, atol=1e-5)
+        else:
+            torch.testing.assert_close(hf, want, atol=1e-5, rtol=0)
+    assert n_differs_from_hf >= 1
+
+
+def test_seq_cls_logits_fix_only_when_model_uses_rightmost_non_pad():
+    from behavior_engine.harness.runner import _seq_cls_logits
+
+    head = torch.arange(2 * 4 * 3, dtype=torch.float32).reshape(2, 4, 3)
+    ids = torch.tensor([[2, 5, 3, 3], [2, 5, 6, 3]])  # pad=3; row0 ends in real 3 (len 3)
+    lengths = torch.tensor([3, 3])
+    hf = torch.stack([head[0, 1], head[1, 2]])  # rightmost non-pad positions
+    got = _seq_cls_logits(hf, head, ids, lengths, 3)
+    torch.testing.assert_close(got[0], head[0, 2])  # corrected to the true last token
+    torch.testing.assert_close(got[1], hf[1])  # untouched
+    other = torch.stack([head[0, 0], head[1, 0]])  # model pools elsewhere: leave as is
+    torch.testing.assert_close(_seq_cls_logits(other, head, ids, lengths, 3), other)
+    assert _seq_cls_logits(hf, None, ids, lengths, 3) is hf
+    assert _seq_cls_logits(hf, head, ids, lengths, None) is hf

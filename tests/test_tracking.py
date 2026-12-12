@@ -30,6 +30,12 @@ EXPECTED_KEYS = {
     "environment",
     "metrics",
     "logged_at",
+    "error",
+    "warnings",
+    "tokenizer_hash",
+    "model_config_hash",
+    "attn_implementation",
+    "generation",
 }
 
 
@@ -330,7 +336,12 @@ def test_mlflow_log_run_logs_params_tags_metrics_and_manifest(fake_mlflow):
     assert params["probe_set_version"] == "1"
     assert params["probe_set_hash"] == "probe-hash"
     assert params["seed"] == "7"
-    assert by_name["set_tags"] == {"status": "complete", "run_id": "run-9"}
+    assert by_name["set_tags"] == {
+        "status": "complete",
+        "run_id": "run-9",
+        "error": "",
+        "warnings": "[]",
+    }
     assert by_name["log_metrics"] == {"acc": 0.25}
     artifact_file, manifest_dict = by_name["log_dict"]
     assert artifact_file == "manifest.json"
@@ -388,3 +399,99 @@ def test_make_tracker_is_case_sensitive():
 def test_make_tracker_local_requires_path():
     with pytest.raises(TypeError):
         make_tracker("local")
+
+
+# --------------------------------------------------------------------------
+# Failure / identity / generation fields, log_failure
+# --------------------------------------------------------------------------
+
+
+def test_local_logs_error_warnings_identity_and_generation(tmp_path):
+    cfg = {
+        "seed": 1,
+        "generation": {
+            "do_sample": True,
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "top_k": 5,
+            "num_samples": 3,
+            "max_new_tokens": 12,
+        },
+    }
+    m = make_manifest(
+        config=cfg,
+        status="failed",
+        error="boom",
+        warnings=["fp16 overflow"],
+        tokenizer_hash="tok",
+        model_config_hash="mc",
+        attn_implementation="sdpa",
+    )
+    t = LocalJsonlTracker(tmp_path / "t.jsonl")
+    t.log_run(m)
+    e = t.list_runs()[0]
+    assert e["error"] == "boom" and e["warnings"] == ["fp16 overflow"]
+    assert (e["tokenizer_hash"], e["model_config_hash"], e["attn_implementation"]) == (
+        "tok",
+        "mc",
+        "sdpa",
+    )
+    assert e["generation"] == cfg["generation"]
+
+
+def test_local_missing_identity_and_generation_are_none(tmp_path):
+    t = LocalJsonlTracker(tmp_path / "t.jsonl")
+    t.log_run(make_manifest())
+    e = t.list_runs()[0]
+    assert e["error"] is None and e["warnings"] == [] and e["tokenizer_hash"] is None
+    assert e["generation"]["do_sample"] is None and e["generation"]["max_new_tokens"] is None
+
+
+def test_local_log_failure_entry(tmp_path):
+    from behavior_engine.core import canonical_hash
+
+    t = LocalJsonlTracker(tmp_path / "sub" / "t.jsonl")
+    cfg = {"seed": 3, "model": {"name_or_path": "x"}}
+    t.log_failure(cfg, "model not found")
+    (e,) = t.list_runs()
+    assert e["run_id"] is None and e["status"] == "failed_before_run"
+    assert e["error"] == "model not found" and e["config_hash"] == canonical_hash(cfg)
+    assert datetime.fromisoformat(e["logged_at"]).utcoffset().total_seconds() == 0
+    assert t.find("run-1") == []
+
+
+def test_log_failure_uncomputable_hash_is_none(tmp_path):
+    t = LocalJsonlTracker(tmp_path / "t.jsonl")
+    t.log_failure({"bad": object()}, "x")
+    assert t.list_runs()[0]["config_hash"] is None
+
+
+def test_null_tracker_log_failure_is_noop():
+    assert NullTracker().log_failure({"a": 1}, "err") is None
+
+
+def test_mlflow_logs_identity_generation_and_failure(fake_mlflow):
+    m = make_manifest(
+        config={"seed": 1, "generation": {"do_sample": True, "max_new_tokens": 4}},
+        error="oops",
+        warnings=["w1"],
+        tokenizer_hash="tok",
+        model_config_hash="mc",
+        attn_implementation="eager",
+    )
+    tracker = MlflowTracker()
+    tracker.log_run(m)
+    by_name = {name: payload for name, payload in fake_mlflow.calls}
+    params, tags = by_name["log_params"], by_name["set_tags"]
+    assert params["tokenizer_hash"] == "tok" and params["model_config_hash"] == "mc"
+    assert params["attn_implementation"] == "eager"
+    assert params["generation.do_sample"] == "True" and params["generation.max_new_tokens"] == "4"
+    assert params["generation.top_p"] == ""
+    assert tags["error"] == "oops" and json.loads(tags["warnings"]) == ["w1"]
+
+    fake_mlflow.calls.clear()
+    tracker.log_failure({"seed": 1}, "early failure")
+    by_name = {name: payload for name, payload in fake_mlflow.calls}
+    assert by_name["set_tags"]["status"] == "failed_before_run"
+    assert by_name["set_tags"]["error"] == "early failure"
+    assert by_name["log_params"]["config_hash"]

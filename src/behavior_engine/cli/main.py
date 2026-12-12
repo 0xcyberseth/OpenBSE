@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 import traceback
@@ -108,6 +109,22 @@ def _progress_printer():
     return cb
 
 
+class _RunSeen:
+    """Tracker wrapper that remembers whether ``log_run`` was called (a manifest existed)."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.seen = False
+
+    def log_run(self, manifest: Any, metrics: dict[str, float] | None = None) -> None:
+        """Forward to the wrapped tracker and remember that a run was logged."""
+        self.seen = True
+        self._inner.log_run(manifest, metrics)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
 @app.command()
 def run(
     ctx: typer.Context,
@@ -121,6 +138,7 @@ def run(
 ) -> None:
     """Execute a run; the last stdout line is the run id."""
     cfg, settings = _load(ctx, config, set_, store, probes, tracker, debug)
+    trk = None
     try:
         from ..harness.pipeline import execute_run
         from ..probes import ProbeLibrary
@@ -128,7 +146,7 @@ def run(
         from ..tracking import make_tracker
 
         kwargs = {"path": settings.tracking_path} if settings.tracker == "local" else {}
-        trk = make_tracker(settings.tracker, **kwargs)
+        trk = _RunSeen(make_tracker(settings.tracker, **kwargs))
         run_id = execute_run(
             cfg,
             store=ActivationStore(settings.store),
@@ -137,6 +155,10 @@ def run(
             progress=None if quiet else _progress_printer(),
         )
     except Exception as e:
+        if trk is not None and not trk.seen:
+            # failure before a manifest existed: leave a trace in the tracker
+            with contextlib.suppress(Exception):
+                trk.log_failure(cfg.to_dict(), f"{type(e).__name__}: {e}")
         raise _fail(ctx, e, debug) from None
     typer.echo(run_id)
 

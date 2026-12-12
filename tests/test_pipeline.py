@@ -82,6 +82,11 @@ def test_end_to_end_reproducible(env, tiny_models, arch):
     assert list(acts) == ["hs_001"] and acts["hs_001"].shape == (32, 32)
     np.testing.assert_array_equal(acts["hs_001"], h1.activations(1, "mean"))
 
+    assert m.tokenizer_hash and m.tokenizer_hash == h2.manifest.tokenizer_hash
+    assert m.model_config_hash and m.attn_implementation
+    for k in ("transformers", "zarr", "pyarrow", "behavior_engine", "git_sha", "host", "pid"):
+        assert k in m.environment
+
     logged = tracker.find(r1)
     assert len(logged) == 1 and logged[0]["status"] == "complete"
     if arch != "bert":
@@ -151,3 +156,20 @@ def test_progress_callback(env, tiny_models):
         progress=lambda d, t: calls.append((d, t)),
     )
     assert calls[-1] == (32, 32) and [d for d, _ in calls] == sorted(d for d, _ in calls)
+
+
+def test_tracker_failure_after_complete_does_not_fail_run(env, tiny_models):
+    store, lib, _ = env
+
+    class Broken:
+        def log_run(self, manifest, metrics=None):
+            raise RuntimeError("tracker down")
+
+        def list_runs(self):
+            return []
+
+    with pytest.warns(UserWarning, match="tracker down"):
+        run_id = execute_run(
+            _cfg(tiny_models["bert"], "bert"), store=store, probes=lib, tracker=Broken()
+        )
+    assert store.open(run_id).manifest.status == "complete"

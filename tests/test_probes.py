@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 
 import pytest
 
@@ -54,8 +55,9 @@ def test_round_trip(tmp_path):
     assert type(loaded.items[0].label) is int
     assert type(loaded.items[1].label) is str
     assert loaded.items[2].label is None
-    assert type(loaded.items[0].metadata) is dict
-    assert loaded.items[0].metadata["nested"]["k"][2] == {"z": None}
+    assert isinstance(loaded.items[0].metadata, Mapping)
+    assert loaded.items[0].to_dict()["metadata"]["nested"]["k"] == [1, 2, {"z": None}]
+    assert loaded.items[0].metadata["nested"]["k"][2]["z"] is None
     assert lib.load_ref(ProbeSetRef("demo", "1")) == ps
     raw = path.read_bytes()
     assert b"\r" not in raw and raw.endswith(b"\n")
@@ -404,3 +406,68 @@ def test_register_builtins_idempotent(tmp_path):
     assert lib.load("tiny-reference", "1") == tiny_reference()
     assert lib.load("tiny-stress", "1") == tiny_stress()
     assert lib.load("tiny-paired", "1") == tiny_paired()
+
+
+# ------------------------------------------------ review fixes: save idempotency, kinds
+
+
+def test_save_kind_or_description_differ_raises(tmp_path):
+    lib = ProbeLibrary(tmp_path)
+    ps = _ps()
+    lib.save(ps)
+    other_kind = ProbeSet(ps.name, ps.version, ps.items, kind="stress", description=ps.description)
+    with pytest.raises(ProbeSetExistsError, match="kind"):
+        lib.save(other_kind)
+    other_desc = ProbeSet(ps.name, ps.version, ps.items, kind=ps.kind, description="other")
+    with pytest.raises(ProbeSetExistsError, match="description"):
+        lib.save(other_desc)
+    lib.save(other_desc, overwrite=True)
+    assert lib.load("demo", "1").description == "other"
+
+
+def test_save_detects_corruption_behind_intact_header(tmp_path):
+    lib = ProbeLibrary(tmp_path)
+    path = lib.save(_ps())
+
+    def drop_last_item(lines):
+        return lines[:-2] + [""]
+
+    _rewrite(path, drop_last_item)
+    with pytest.raises(ProbeSetExistsError, match="corrupt"):
+        lib.save(_ps())
+    lib.save(_ps(), overwrite=True)  # repairs
+    assert lib.load("demo", "1") == _ps()
+    lib.save(_ps())  # and is idempotent again
+
+
+def test_save_detects_unreadable_header(tmp_path):
+    lib = ProbeLibrary(tmp_path)
+    path = lib.save(_ps())
+    path.write_text("not json\n", encoding="utf-8")
+    with pytest.raises(ProbeSetExistsError, match="corrupt"):
+        lib.save(_ps())
+
+
+def test_builders_validate_kind_up_front(tmp_path):
+    with pytest.raises(ValueError, match="kind"):
+        from_records("n", "1", [{"text": "a"}], kind="bogus")
+    j = tmp_path / "a.jsonl"
+    j.write_text('{"text": "a"}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="kind"):
+        from_jsonl(j, "n", "1", kind="bogus")
+    c = tmp_path / "a.csv"
+    c.write_text("text\na\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="kind"):
+        from_csv(c, "n", "1", kind="bogus")
+
+
+def test_builders_work_with_frozen_metadata(tmp_path):
+    base = from_records("b", "1", [{"text": "he runs", "tags": ["x", {"y": 1}], "m": {"k": 2}}])
+    pairs = make_minimal_pairs("p", "1", base.items, "g", {"he": "she"})
+    assert len(pairs.items) == 2
+    md = pairs.items[0].to_dict()["metadata"]
+    assert md["tags"] == ["x", {"y": 1}] and md["m"] == {"k": 2} and md["variant"] == "a"
+    lib = ProbeLibrary(tmp_path)
+    lib.save(pairs)
+    assert lib.load("p", "1") == pairs
+    lib.save(pairs)

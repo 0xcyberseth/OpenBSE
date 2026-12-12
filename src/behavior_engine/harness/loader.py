@@ -5,15 +5,19 @@ The loader is deliberately small and explicit:
 * the Auto class is chosen from ``spec.task`` (never guessed from the checkpoint),
 * the compute dtype and device are applied exactly as requested,
 * every parameter is frozen (``requires_grad=False``) and the model is put in eval mode,
-* the tokenizer always has a pad token (falls back to EOS),
-* the weights are identified by a content checksum (``weights_checksum``), which is
-  what the run manifest records as the model identity.
+* the tokenizer always has a pad token (falls back to EOS), and the model config /
+  generation config get the same ``pad_token_id`` when the checkpoint ships none
+  (GPT-2 and Llama checkpoints do not),
+* the model is identified by a content checksum of its weights (``weights_checksum``),
+  a tokenizer hash (``tokenizer_hash``), a config hash (``config_hash``) and the
+  attention implementation; the run manifest records all four.
 """
 
 from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -36,6 +40,9 @@ class LoadedModel:
     ``n_hidden_states`` is ``len(hidden_states)`` with ``output_hidden_states=True``
     (``num_hidden_layers + 1``), or None when the config does not expose it.
     ``device`` is the device of the input embeddings: inputs are moved there.
+    ``tokenizer_hash`` / ``model_config_hash``: see ``tokenizer_hash()`` and
+    ``config_hash()``. ``attn_implementation``: ``model.config._attn_implementation``
+    (``"eager"``, ``"sdpa"``, ...) or None when the config does not expose it.
     """
 
     model: torch.nn.Module
@@ -46,6 +53,9 @@ class LoadedModel:
     n_hidden_states: int | None
     model_class: str
     device: torch.device
+    tokenizer_hash: str | None = None
+    model_config_hash: str | None = None
+    attn_implementation: str | None = None
 
 
 def _auto_class(task: str):
@@ -101,6 +111,88 @@ def weights_checksum(model: torch.nn.Module) -> str:
     return "sha256:" + h.hexdigest()
 
 
+#: ``model.config.to_dict()`` keys left out of ``config_hash``: they describe where and
+#: how the checkpoint was loaded, not what the model computes. ``dtype``/``torch_dtype``
+#: is the compute dtype (already in ``ModelSpec.dtype`` and the weights checksum);
+#: ``_attn_implementation*`` is reported separately as ``attn_implementation``.
+CONFIG_HASH_EXCLUDED_KEYS: frozenset[str] = frozenset(
+    {
+        "_name_or_path",
+        "transformers_version",
+        "_commit_hash",
+        "torch_dtype",
+        "dtype",
+        "_attn_implementation",
+        "_attn_implementation_internal",
+        "_attn_implementation_autoset",
+    }
+)
+
+#: Keys of the backend tokenizer JSON that reflect transient call state (transformers
+#: rewrites them whenever it tokenizes with padding/truncation), not the tokenizer.
+_TOKENIZER_JSON_VOLATILE: tuple[str, ...] = ("padding", "truncation")
+
+
+def _sha256_json(obj: Any) -> str:
+    text = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=repr)
+    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _strip_keys(obj: Any, keys: frozenset[str]) -> Any:
+    if isinstance(obj, dict):
+        return {str(k): _strip_keys(v, keys) for k, v in obj.items() if k not in keys}
+    if isinstance(obj, (list, tuple)):
+        return [_strip_keys(v, keys) for v in obj]
+    return obj
+
+
+def tokenizer_hash(tokenizer: Any) -> str:
+    """Content hash of a tokenizer: ``"sha256:<hex>"`` over a canonical description.
+
+    The description is: for fast tokenizers the backend tokenizer JSON
+    (``backend_tokenizer.to_str()``: vocabulary/merges, normalizer, pre-tokenizer,
+    post-processor, decoder, added tokens) minus its transient ``padding`` and
+    ``truncation`` sections; for slow tokenizers the sorted vocabulary (incl. added
+    tokens). Plus the special-tokens map and the chat template, if any.
+    Padding/truncation side and ``model_max_length`` are not part of it. Independent
+    of the path the tokenizer was loaded from.
+    """
+    backend = getattr(tokenizer, "backend_tokenizer", None) if tokenizer.is_fast else None
+    if backend is not None:
+        body = json.loads(backend.to_str())
+        for k in _TOKENIZER_JSON_VOLATILE:
+            body.pop(k, None)
+        desc: dict[str, Any] = {"fast": True, "backend": body}
+    else:
+        desc = {"fast": False, "vocab": sorted(tokenizer.get_vocab().items())}
+    desc["special_tokens"] = {
+        str(k): (list(map(str, v)) if isinstance(v, (list, tuple)) else str(v))
+        for k, v in tokenizer.special_tokens_map.items()
+    }
+    desc["chat_template"] = getattr(tokenizer, "chat_template", None)
+    return _sha256_json(desc)
+
+
+def config_hash(config: Any) -> str:
+    """Hash of a model config: ``"sha256:<hex>"`` of canonical JSON of ``config.to_dict()``.
+
+    Keys in ``CONFIG_HASH_EXCLUDED_KEYS`` (load path, transformers version, hub commit,
+    compute dtype, attention implementation) are removed at every nesting level, so the
+    hash is the same for the same checkpoint loaded from different paths or dtypes.
+    Values JSON cannot represent are hashed by ``repr``.
+    """
+    return _sha256_json(_strip_keys(config.to_dict(), CONFIG_HASH_EXCLUDED_KEYS))
+
+
+def max_positions(config: Any) -> int | None:
+    """``max_position_embeddings`` or ``n_positions`` of a model config, else None."""
+    for name in ("max_position_embeddings", "n_positions"):
+        v = getattr(config, name, None)
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            return v
+    return None
+
+
 def _input_device(model: torch.nn.Module) -> torch.device:
     try:
         emb = model.get_input_embeddings()  # type: ignore[operator]
@@ -123,7 +215,14 @@ def load_model(spec: ModelSpec) -> LoadedModel:
       ``device_map="auto"`` (requires ``accelerate``), anything else is ``.to(device)``.
     * The model is returned in eval mode with all parameters frozen.
     * The tokenizer gets ``pad_token = eos_token`` when it has no pad token
-      (``ValueError`` if it has neither).
+      (``ValueError`` if it has neither). If ``model.config.pad_token_id`` is None it is
+      set to the tokenizer's pad id, and so is ``model.generation_config.pad_token_id``
+      when a generation config exists without one (needed e.g. for batched
+      ``*ForSequenceClassification`` on GPT-2/Llama). Note that with ``pad == eos`` a
+      real EOS input token has the pad id: the runner always derives masks and lengths
+      from the tokenizer's ``attention_mask``, never from ``token == pad``.
+    * Identity: weights checksum, ``tokenizer_hash``, ``config_hash`` (computed after
+      the pad fix above, i.e. of the config as run) and the attention implementation.
     * ``revision``: the resolved hub commit hash when transformers exposes it,
       else ``spec.revision`` (None for a local directory without an explicit revision).
 
@@ -176,6 +275,11 @@ def load_model(spec: ModelSpec) -> LoadedModel:
         tokenizer.pad_token = tokenizer.eos_token
 
     config = getattr(model, "config", None)
+    if config is not None and getattr(config, "pad_token_id", None) is None:
+        config.pad_token_id = tokenizer.pad_token_id
+    gen_cfg = getattr(model, "generation_config", None)
+    if gen_cfg is not None and getattr(gen_cfg, "pad_token_id", None) is None:
+        gen_cfg.pad_token_id = tokenizer.pad_token_id
     n_layers = getattr(config, "num_hidden_layers", None)
     n_hidden_states = int(n_layers) + 1 if isinstance(n_layers, int) else None
 
@@ -190,4 +294,7 @@ def load_model(spec: ModelSpec) -> LoadedModel:
         n_hidden_states=n_hidden_states,
         model_class=type(model).__name__,
         device=_input_device(model),
+        tokenizer_hash=tokenizer_hash(tokenizer),
+        model_config_hash=config_hash(config) if config is not None else None,
+        attn_implementation=getattr(config, "_attn_implementation", None),
     )
