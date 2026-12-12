@@ -1,0 +1,244 @@
+"""Run configuration objects.
+
+These dataclasses are the *only* input to the harness. A run is fully determined
+by its ``RunConfig`` plus the model weights (identified by checksum) and the
+probe set (identified by content hash). ``RunConfig.config_hash()`` is stable
+across processes and Python versions: it hashes a canonical JSON encoding.
+
+Frozen at milestone M1. Additive changes only (new fields with defaults);
+renaming or removing a field is a breaking change.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+Task = Literal["causal_lm", "seq_cls", "base"]
+Pool = Literal["mean", "last", "first"]
+DType = Literal["float32", "float16", "bfloat16"]
+
+VALID_TASKS: tuple[str, ...] = ("causal_lm", "seq_cls", "base")
+VALID_POOLS: tuple[str, ...] = ("mean", "last", "first")
+VALID_DTYPES: tuple[str, ...] = ("float32", "float16", "bfloat16")
+VALID_STORE_DTYPES: tuple[str, ...] = ("float16", "float32")
+
+
+class ConfigError(ValueError):
+    """Raised when a configuration is invalid."""
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """Which model to load and how.
+
+    ``name_or_path``: Hugging Face hub id or a local directory.
+    ``revision``: hub revision (branch, tag or commit). Pin a commit for reproducibility.
+    ``task``: ``causal_lm`` (decoder LMs), ``seq_cls`` (classifiers, e.g. BERT),
+    ``base`` (bare encoder/decoder, activations only).
+    ``dtype``: compute dtype for the weights.
+    ``device``: ``cpu``, ``cuda``, ``cuda:N`` or ``auto`` (device_map="auto").
+    """
+
+    name_or_path: str
+    revision: str | None = None
+    task: Task = "causal_lm"
+    dtype: DType = "float32"
+    device: str = "cpu"
+    trust_remote_code: bool = False
+
+    def validate(self) -> None:
+        if not self.name_or_path:
+            raise ConfigError("model.name_or_path must be non-empty")
+        if self.task not in VALID_TASKS:
+            raise ConfigError(f"model.task must be one of {VALID_TASKS}, got {self.task!r}")
+        if self.dtype not in VALID_DTYPES:
+            raise ConfigError(f"model.dtype must be one of {VALID_DTYPES}, got {self.dtype!r}")
+
+
+@dataclass(frozen=True)
+class ProbeSetRef:
+    """Reference to a versioned probe set in the probe library."""
+
+    name: str
+    version: str
+
+    def validate(self) -> None:
+        if not self.name or not self.version:
+            raise ConfigError("probe_set.name and probe_set.version must be non-empty")
+
+
+@dataclass(frozen=True)
+class CaptureSpec:
+    """Which activations to capture.
+
+    ``layers``: layer selectors. An ``int`` i selects ``hidden_states[i]`` as returned by
+    Hugging Face with ``output_hidden_states=True`` (0 = embeddings output,
+    i = output of block i-1 ... see ``core.layers``). Negative ints count from the end.
+    A ``str`` of the form ``"module:<dotted.name>"`` hooks that submodule's output.
+    ``pools``: sequence poolings stored per input, computed over non-padding tokens.
+    ``per_token_inputs``: how many inputs (sampled deterministically by ``seed``)
+    also keep un-pooled per-token activations. 0 disables per-token storage.
+    ``store_dtype``: dtype activations are written in.
+    """
+
+    layers: tuple[int | str, ...] = ()
+    pools: tuple[Pool, ...] = ("mean", "last")
+    per_token_inputs: int = 0
+    store_dtype: Literal["float16", "float32"] = "float16"
+
+    def validate(self) -> None:
+        for layer in self.layers:
+            if isinstance(layer, bool) or not isinstance(layer, (int, str)):
+                raise ConfigError(f"capture.layers entries must be int or str, got {layer!r}")
+            if isinstance(layer, str) and not (
+                layer.startswith("module:") and len(layer) > len("module:")
+            ):
+                raise ConfigError(
+                    f"string layer selectors must look like 'module:<name>', got {layer!r}"
+                )
+        if len(set(self.layers)) != len(self.layers):
+            raise ConfigError("capture.layers contains duplicates")
+        if not self.pools and self.layers:
+            raise ConfigError("capture.pools must be non-empty when layers are captured")
+        for p in self.pools:
+            if p not in VALID_POOLS:
+                raise ConfigError(f"capture.pools entries must be in {VALID_POOLS}, got {p!r}")
+        if len(set(self.pools)) != len(self.pools):
+            raise ConfigError("capture.pools contains duplicates")
+        if self.per_token_inputs < 0:
+            raise ConfigError("capture.per_token_inputs must be >= 0")
+        if self.store_dtype not in VALID_STORE_DTYPES:
+            raise ConfigError(f"capture.store_dtype must be in {VALID_STORE_DTYPES}")
+
+
+@dataclass(frozen=True)
+class GenerationSpec:
+    """Text generation settings (``causal_lm`` only).
+
+    ``max_new_tokens == 0`` disables generation. Greedy (``do_sample=False``) is the
+    default for comparisons. Sampled runs draw ``num_samples`` generations per input
+    with a fixed ``seed`` so variance is measurable and reproducible.
+    """
+
+    max_new_tokens: int = 0
+    do_sample: bool = False
+    temperature: float = 1.0
+    top_p: float = 1.0
+    num_samples: int = 1
+
+    def validate(self) -> None:
+        if self.max_new_tokens < 0:
+            raise ConfigError("generation.max_new_tokens must be >= 0")
+        if self.num_samples < 1:
+            raise ConfigError("generation.num_samples must be >= 1")
+        if not self.do_sample and self.num_samples != 1:
+            raise ConfigError("generation.num_samples > 1 requires do_sample=True")
+        if self.temperature <= 0:
+            raise ConfigError("generation.temperature must be > 0")
+        if not 0 < self.top_p <= 1:
+            raise ConfigError("generation.top_p must be in (0, 1]")
+
+
+@dataclass(frozen=True)
+class RunConfig:
+    """Complete description of one harness run."""
+
+    model: ModelSpec
+    probe_set: ProbeSetRef
+    capture: CaptureSpec = field(default_factory=CaptureSpec)
+    generation: GenerationSpec = field(default_factory=GenerationSpec)
+    batch_size: int = 8
+    max_length: int = 512
+    top_k: int = 20
+    seed: int = 0
+    tags: tuple[str, ...] = ()
+
+    def validate(self) -> None:
+        self.model.validate()
+        self.probe_set.validate()
+        self.capture.validate()
+        self.generation.validate()
+        if self.batch_size < 1:
+            raise ConfigError("batch_size must be >= 1")
+        if self.max_length < 1:
+            raise ConfigError("max_length must be >= 1")
+        if self.top_k < 1:
+            raise ConfigError("top_k must be >= 1")
+        if self.generation.max_new_tokens > 0 and self.model.task != "causal_lm":
+            raise ConfigError("generation is only supported for task='causal_lm'")
+
+    # ---- serialization -------------------------------------------------
+    def to_dict(self) -> dict[str, Any]:
+        return _to_jsonable(dataclasses.asdict(self))
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> RunConfig:
+        d = dict(d)
+        unknown = set(d) - {f.name for f in dataclasses.fields(cls)}
+        if unknown:
+            raise ConfigError(f"unknown RunConfig keys: {sorted(unknown)}")
+        try:
+            model = ModelSpec(**d.pop("model"))
+            probe = ProbeSetRef(**d.pop("probe_set"))
+        except KeyError as e:
+            raise ConfigError(f"missing required key: {e.args[0]}") from None
+        except TypeError as e:
+            raise ConfigError(str(e)) from None
+        cap = dict(d.pop("capture", {}) or {})
+        for key in ("layers", "pools"):
+            if key in cap:
+                cap[key] = tuple(cap[key])
+        gen = d.pop("generation", {}) or {}
+        if "tags" in d:
+            d["tags"] = tuple(d["tags"])
+        try:
+            cfg = cls(
+                model=model,
+                probe_set=probe,
+                capture=CaptureSpec(**cap),
+                generation=GenerationSpec(**gen),
+                **d,
+            )
+        except TypeError as e:
+            raise ConfigError(str(e)) from None
+        cfg.validate()
+        return cfg
+
+    def config_hash(self) -> str:
+        """SHA-256 of the canonical JSON encoding, excluding ``tags`` and ``model.device``.
+
+        Tags and device are excluded because they do not change what is computed
+        (device can change floating-point results slightly; that is recorded in the
+        run manifest's environment, not treated as a different experiment).
+        """
+        d = self.to_dict()
+        d.pop("tags", None)
+        d["model"].pop("device", None)
+        return canonical_hash(d)
+
+
+def _to_jsonable(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {str(k): _to_jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_jsonable(v) for v in obj]
+    return obj
+
+
+def canonical_json(obj: Any) -> str:
+    """Deterministic JSON: sorted keys, no whitespace, NaN rejected."""
+    return json.dumps(
+        _to_jsonable(obj),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+
+
+def canonical_hash(obj: Any) -> str:
+    return hashlib.sha256(canonical_json(obj).encode("utf-8")).hexdigest()

@@ -1,0 +1,2 @@
+[console_scripts]
+bae = behavior_engine.cli.main:app

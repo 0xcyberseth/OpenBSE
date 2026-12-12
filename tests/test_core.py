@@ -1,0 +1,166 @@
+from __future__ import annotations
+
+import pandas as pd
+import pytest
+
+from behavior_engine.core import (
+    CaptureSpec,
+    ConfigError,
+    DetectorResult,
+    GenerationSpec,
+    LayerError,
+    ModelSpec,
+    ProbeItem,
+    ProbeSet,
+    ProbeSetRef,
+    RunConfig,
+    get_detector,
+    hidden_index,
+    layer_key,
+    list_detectors,
+    module_name,
+    register_detector,
+    resolve_index,
+)
+from behavior_engine.core.registry import unregister_detector
+
+
+def _cfg(**kw) -> RunConfig:
+    base = dict(
+        model=ModelSpec("m"),
+        probe_set=ProbeSetRef("p", "1"),
+        capture=CaptureSpec(layers=(1, -1, "module:transformer.h.0.mlp")),
+    )
+    base.update(kw)
+    return RunConfig(**base)
+
+
+class TestRunConfig:
+    def test_roundtrip_and_hash_stable(self):
+        cfg = _cfg()
+        cfg.validate()
+        again = RunConfig.from_dict(cfg.to_dict())
+        assert again == cfg
+        assert again.config_hash() == cfg.config_hash()
+        assert len(cfg.config_hash()) == 64
+
+    def test_hash_ignores_tags_and_device(self):
+        a = _cfg()
+        b = _cfg(tags=("x",), model=ModelSpec("m", device="cuda"))
+        assert a.config_hash() == b.config_hash()
+
+    def test_hash_changes_with_semantics(self):
+        assert _cfg().config_hash() != _cfg(seed=1).config_hash()
+        assert _cfg().config_hash() != _cfg(model=ModelSpec("m", revision="abc")).config_hash()
+
+    @pytest.mark.parametrize(
+        "kw",
+        [
+            dict(batch_size=0),
+            dict(max_length=0),
+            dict(top_k=0),
+            dict(capture=CaptureSpec(layers=(1, 1))),
+            dict(capture=CaptureSpec(layers=("transformer.h.0",))),
+            dict(capture=CaptureSpec(layers=(True,))),
+            dict(capture=CaptureSpec(pools=("max",))),
+            dict(capture=CaptureSpec(layers=(1,), pools=())),
+            dict(capture=CaptureSpec(per_token_inputs=-1)),
+            dict(generation=GenerationSpec(num_samples=2)),
+            dict(generation=GenerationSpec(max_new_tokens=-1)),
+            dict(generation=GenerationSpec(do_sample=True, temperature=0)),
+            dict(generation=GenerationSpec(do_sample=True, top_p=0)),
+            dict(model=ModelSpec("m", task="seq_cls"), generation=GenerationSpec(max_new_tokens=4)),
+            dict(model=ModelSpec("m", task="nope")),
+            dict(model=ModelSpec("")),
+        ],
+    )
+    def test_invalid(self, kw):
+        with pytest.raises(ConfigError):
+            _cfg(**kw).validate()
+
+    def test_from_dict_rejects_unknown_and_missing(self):
+        d = _cfg().to_dict()
+        d["bogus"] = 1
+        with pytest.raises(ConfigError):
+            RunConfig.from_dict(d)
+        d = _cfg().to_dict()
+        del d["model"]
+        with pytest.raises(ConfigError):
+            RunConfig.from_dict(d)
+        d = _cfg().to_dict()
+        d["capture"]["bogus"] = 1
+        with pytest.raises(ConfigError):
+            RunConfig.from_dict(d)
+
+
+class TestLayers:
+    def test_keys(self):
+        assert layer_key(3) == "hs_003"
+        assert layer_key(-1, 13) == "hs_012"
+        assert layer_key("module:model.layers.2.mlp") == "mod_model.layers.2.mlp"
+        assert layer_key("hs_004") == "hs_004"
+        assert layer_key(layer_key("module:a.b")) == "mod_a.b"
+        assert hidden_index("hs_012") == 12 and hidden_index("mod_x") is None
+        assert module_name("mod_a.b") == "a.b" and module_name("hs_001") is None
+
+    @pytest.mark.parametrize("bad", [True, 1.0, "x", "module:", "module:a/b", "mod_"])
+    def test_bad(self, bad):
+        with pytest.raises(LayerError):
+            layer_key(bad)
+
+    def test_range(self):
+        assert resolve_index(-4, 4) == 0
+        with pytest.raises(LayerError):
+            resolve_index(4, 4)
+        with pytest.raises(LayerError):
+            resolve_index(-5, 4)
+        with pytest.raises(LayerError):
+            layer_key(-1)
+        with pytest.raises(LayerError):
+            layer_key(9, 4)
+
+
+class TestProbeSet:
+    def test_hash_and_frame(self):
+        items = (ProbeItem("a", "hi", 1, {"domain": "x"}), ProbeItem("b", "yo"))
+        ps = ProbeSet("s", "1", items)
+        assert ps.content_hash == ProbeSet("other", "9", items).content_hash
+        assert ps.content_hash != ProbeSet("s", "1", items[::-1]).content_hash
+        f = ps.to_frame()
+        assert list(f.columns) == ["input_index", "input_id", "text", "label", "metadata_json"]
+        assert f.label.iloc[0] == "1" and pd.isna(f.label.iloc[1])
+
+    def test_duplicate_ids(self):
+        with pytest.raises(ValueError):
+            ProbeSet("s", "1", (ProbeItem("a", "x"), ProbeItem("a", "y")))
+
+
+class TestDetectorContract:
+    def test_result_requires_score(self):
+        with pytest.raises(ValueError):
+            DetectorResult(pd.DataFrame({"x": [1]}), pd.DataFrame(), {})
+        with pytest.raises(ValueError):
+            DetectorResult(pd.DataFrame({"score": [1]}), pd.DataFrame({"x": [1]}), {})
+        DetectorResult(pd.DataFrame({"score": [1.0]}), pd.DataFrame(), {"p": 0.5})
+
+    def test_registry(self):
+        class Dummy:
+            name = "dummy"
+            requires: set[str] = {"outputs"}
+
+            def fit(self, reference):
+                pass
+
+            def score(self, run):
+                return DetectorResult(pd.DataFrame({"score": []}), pd.DataFrame(), {})
+
+        try:
+            register_detector("dummy_test")(Dummy)
+            assert "dummy_test" in list_detectors()
+            assert isinstance(get_detector("dummy_test"), Dummy)
+            with pytest.raises(ValueError):
+                register_detector("dummy_test")(lambda: Dummy())
+            with pytest.raises(KeyError):
+                get_detector("nope_nope")
+        finally:
+            unregister_detector("dummy_test")

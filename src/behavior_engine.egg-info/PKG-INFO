@@ -1,0 +1,26 @@
+Metadata-Version: 2.4
+Name: behavior-engine
+Version: 0.1.0.dev0
+Summary: Behavioral analysis engine for open-weight ML models: anomalies, version diffs, activations, triggers, drift, backdoors.
+Requires-Python: >=3.10
+Requires-Dist: numpy>=1.26
+Requires-Dist: pandas>=2.1
+Requires-Dist: pyarrow>=14
+Requires-Dist: zarr>=2.16
+Requires-Dist: torch>=2.2
+Requires-Dist: transformers>=4.40
+Requires-Dist: safetensors>=0.4
+Requires-Dist: tokenizers>=0.15
+Requires-Dist: pyyaml>=6
+Requires-Dist: typer>=0.12
+Provides-Extra: stats
+Requires-Dist: scipy>=1.11; extra == "stats"
+Requires-Dist: scikit-learn>=1.4; extra == "stats"
+Requires-Dist: statsmodels>=0.14; extra == "stats"
+Provides-Extra: mlflow
+Requires-Dist: mlflow>=2.10; extra == "mlflow"
+Provides-Extra: dev
+Requires-Dist: pytest>=8; extra == "dev"
+Requires-Dist: pytest-cov>=5; extra == "dev"
+Requires-Dist: ruff>=0.4; extra == "dev"
+Requires-Dist: mypy>=1.8; extra == "dev"
