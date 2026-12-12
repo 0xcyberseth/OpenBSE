@@ -107,3 +107,34 @@ at alpha, per-anomaly-type recall.
 
 Honesty rule: the benchmark is simulated; all reports must say "simulated outputs" until a real
 model run replaces it.
+
+## Amendment 1 (after supervisor review, 2026-12-12)
+
+Findings: the first simulator gave the detector signals a real store does not have
+(output-side activations that depended on the anomaly, while real capture was prompt-only) and a
+closed vocabulary that made out-of-vocabulary rate an exact label indicator for toxic and
+wrong-language rows. Decisions:
+
+1. **Generated-text activations.** `CaptureSpec.generated_pools` (core, done) adds pools
+   `gen_mean` / `gen_last`: a teacher-forced pass over prompt + generated tokens (sample 0),
+   pooled over generated positions. Ordinary pools stay prompt-only. The detector's output-side
+   embedding is `activation:<deepest hs>:gen_mean` when present; otherwise a text `Embedder`
+   over generated text (default `HashingEmbedder`); the conditional model regresses the
+   output-side embedding on the prompt-side `mean` pool.
+2. **Realistic simulator.** The simulator must produce exactly what the real store would hold:
+   prompt pools depend only on the prompt; `gen_*` pools depend on prompt *and* generated text.
+   Open vocabulary: clean outputs include Zipf-distributed rare words, names and numbers, and
+   benign uses of lexicon words ("damn good", "I hate waiting") in the reference; insults in toxic
+   rows are not guaranteed to be out-of-vocabulary. Truncation matches HF `generate`: some clean
+   outputs hit `max_new_tokens` at a sentence boundary; truncated anomalies hit the limit
+   mid-sentence. No single column or vocabulary indicator may separate any anomaly type perfectly
+   (test it per type).
+3. **Features.** `out_foreign_script_ratio` (share of letters outside the reference's dominant
+   script, fitted in the detector), a one-sided "too short / too long vs reference" length
+   feature, a "hit limit without EOS mid-sentence" feature, and a narrower toxicity lexicon.
+4. **Statistics hygiene.** Default `calibration_fraction` such that n_cal >= 2000 when the
+   reference allows (else a summary note with the conditional-FPR spread); FDR mode notes when
+   m/(n_cal+1) > alpha; no temp-dir leaks; report pooled FPR plus conditional spread.
+5. **Re-run acceptance** on seeds never used for tuning (20, 21, 22), with and without the
+   reference-vocabulary features, and report both honestly. Acceptance is claimed only for the
+   default configuration on those seeds and is labelled "simulated outputs".

@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ..core.config import VALID_POOLS, canonical_hash
+from ..core.config import STORE_POOLS, canonical_hash
 from ..core.interfaces import PerTokenActivations
 from ..core.layers import LayerError, hidden_index, layer_key
 from ..core.types import RunManifest
@@ -139,8 +139,8 @@ class MemoryRunHandle:
                 raise ValueError(f"invalid layer key {key!r}: {e}") from e
             if canonical != key:
                 raise ValueError(f"layer key must be canonical: {key!r} -> {canonical!r}")
-            if pool not in VALID_POOLS:
-                raise ValueError(f"invalid pool {pool!r}; valid: {VALID_POOLS}")
+            if pool not in STORE_POOLS:
+                raise ValueError(f"invalid pool {pool!r}; valid: {STORE_POOLS}")
             a = np.array(arr)
             if not np.issubdtype(a.dtype, np.floating):
                 raise ValueError(f"activations ({key}, {pool}) must be floating point")
