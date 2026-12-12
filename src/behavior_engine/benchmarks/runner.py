@@ -29,12 +29,22 @@ Statistical choices (documented)
   ``Beta(k, n_cal + 1 - k)`` with ``k = floor(alpha (n_cal + 1))``; its mean and SD are
   reported (``conformal_expected_fpr``, ``conformal_fpr_sd``) because they, not the fresh-run
   size, dominate the per-seed variability.
+  The 5% / 95% quantiles of that Beta distribution are reported per seed
+  (``conditional_fpr_q05`` / ``conditional_fpr_q95``) and as the mean over seeds; with the
+  default reference size (``n_ref=5000``) the detector's default split gives ``n_cal = 2000``.
+* Per-anomaly-type recall at the flag is also pooled over seeds (flagged / total of that
+  type) with a Wilson 95% interval (``recall_by_type``).
 * Acceptance (docs/M2_SPEC.md): mean AUROC >= 0.90, mean TPR at 1% FPR >= 0.80, and
   ``|pooled fresh FPR - alpha| <= 0.005``.
+* Ablations (:func:`run_ablation_suite`): the same seeds and simulated runs for several
+  detector / data variants (default; no reference-vocabulary features; no ``gen_*`` pools,
+  i.e. prompt-only activations + text embedder for the output side). Generated benchmarks are
+  cached (``functools.lru_cache``) so the variants see identical runs.
 """
 
 from __future__ import annotations
 
+import functools
 import inspect
 import json
 import math
@@ -46,17 +56,106 @@ import numpy as np
 import pandas as pd
 from scipy import stats as sps
 
-from ..core.interfaces import Detector
+from ..core.interfaces import Detector, RunHandle
 from ..stats import auprc, auroc, tpr_at_fpr
-from .injected_anomalies import ANOMALY_TYPES, make_injected_anomaly_benchmark
+from ..testing.memory_run import MemoryRunHandle
+from .injected_anomalies import ANOMALY_TYPES, InjectedAnomalyBenchmark
+from .injected_anomalies import make_injected_anomaly_benchmark as _make_benchmark
 
 __all__ = [
     "ACCEPTANCE",
+    "ABLATION_VARIANTS",
+    "AblationReport",
     "BenchmarkReport",
+    "Variant",
     "clopper_pearson",
     "make_fresh_clean",
+    "run_ablation_suite",
     "run_injected_anomaly_benchmark",
+    "strip_generated_pools",
+    "wilson_interval",
 ]
+
+
+@functools.lru_cache(maxsize=8)
+def _cached_benchmark(
+    n_ref: int,
+    n_test: int,
+    anomaly_rate: float,
+    seed: int,
+    hidden: int,
+    max_new_tokens: int,
+    legacy: bool,
+) -> InjectedAnomalyBenchmark:
+    return _make_benchmark(
+        n_ref=n_ref,
+        n_test=n_test,
+        anomaly_rate=anomaly_rate,
+        seed=seed,
+        hidden=hidden,
+        max_new_tokens=max_new_tokens,
+        legacy=legacy,
+    )
+
+
+def _get_benchmark(
+    n_ref: int,
+    n_test: int,
+    anomaly_rate: float,
+    seed: int,
+    hidden: int,
+    max_new_tokens: int,
+    legacy: bool = False,
+) -> InjectedAnomalyBenchmark:
+    """Cached call of :func:`injected_anomalies.make_injected_anomaly_benchmark`. Handles
+    return copies from ``outputs()`` / ``activations()``, so sharing the cached runs between
+    detectors is safe."""
+    return _cached_benchmark(
+        int(n_ref),
+        int(n_test),
+        float(anomaly_rate),
+        int(seed),
+        int(hidden),
+        int(max_new_tokens),
+        bool(legacy),
+    )
+
+
+def wilson_interval(k: int, n: int, level: float = 0.95) -> tuple[float, float]:
+    """Wilson score interval for a binomial proportion ``k / n``."""
+    if n <= 0 or not 0 <= k <= n:
+        raise ValueError("need n > 0 and 0 <= k <= n")
+    z = float(sps.norm.ppf(0.5 + level / 2))
+    ph = k / n
+    den = 1 + z * z / n
+    mid = (ph + z * z / (2 * n)) / den
+    half = z * math.sqrt(ph * (1 - ph) / n + z * z / (4 * n * n)) / den
+    return max(0.0, mid - half), min(1.0, mid + half)
+
+
+def strip_generated_pools(run: RunHandle) -> MemoryRunHandle:
+    """Copy of ``run`` without ``gen_*`` pools (prompt-only activations, as captured before
+    ``CaptureSpec.generated_pools`` existed); outputs, probe items and config are kept, with
+    ``capture.generated_pools`` emptied."""
+    acts = {
+        (key, pool): run.activations(key, pool)
+        for key in run.layers()
+        for pool in (run.manifest.pools or [])
+        if not pool.startswith("gen_")
+    }
+    cfg = json.loads(json.dumps(run.manifest.config))
+    if "capture" in cfg:
+        cfg["capture"]["generated_pools"] = []
+    eos = (run.manifest.environment or {}).get("generation_eos_ids")
+    return MemoryRunHandle(
+        run.run_id + "-promptonly",
+        run.outputs(),
+        run.probe_items(),
+        acts,
+        config=cfg,
+        generation_eos_ids=[int(x) for x in eos.split(",")] if eos else None,
+    )
+
 
 #: Acceptance thresholds from docs/M2_SPEC.md.
 ACCEPTANCE: dict[str, float] = {
@@ -84,21 +183,27 @@ def clopper_pearson(k: int, n: int, level: float = 0.95) -> tuple[float, float]:
 
 
 def make_fresh_clean(
-    seed: int, n_ref: int, n_fresh: int, hidden: int = 64, max_new_tokens: int = 32
-):
+    seed: int,
+    n_ref: int,
+    n_fresh: int,
+    hidden: int = 64,
+    max_new_tokens: int = 32,
+    legacy: bool = False,
+) -> MemoryRunHandle:
     """Fresh clean run of ``n_fresh`` rows from the same simulated world as ``seed``.
 
     Calls the unmodified generator with ``n_test=n_fresh, anomaly_rate=0``; the returned run's
     first ``n_test`` rows equal the default ``fresh_clean`` of a benchmark with the same
     ``seed``, ``n_ref``, ``hidden`` and ``max_new_tokens`` (same random stream).
     """
-    b = make_injected_anomaly_benchmark(
+    b = _get_benchmark(
         n_ref=n_ref,
         n_test=n_fresh,
         anomaly_rate=0.0,
         seed=seed,
         hidden=hidden,
         max_new_tokens=max_new_tokens,
+        legacy=legacy,
     )
     return b.fresh_clean
 
@@ -154,6 +259,8 @@ class BenchmarkReport:
         score column and the ensemble (``method == "ensemble"``).
     acceptance : verdicts and the thresholds used.
     config : the benchmark parameters.
+    recall_by_type : anomaly type -> ``{"k", "n", "recall", "wilson95"}`` pooled over seeds
+        (recall at the conformal flag ``p_value <= alpha``).
     """
 
     per_seed: pd.DataFrame
@@ -162,6 +269,7 @@ class BenchmarkReport:
     ablation: pd.DataFrame
     acceptance: dict[str, Any]
     config: dict[str, Any] = field(default_factory=dict)
+    recall_by_type: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def ablation_summary(self) -> pd.DataFrame:
         """Mean AUROC / TPR@1%FPR per method over seeds, sorted by AUROC (descending)."""
@@ -182,6 +290,7 @@ class BenchmarkReport:
                 "acceptance": self.acceptance,
                 "aggregate": self.aggregate,
                 "fpr": self.fpr,
+                "recall_by_type": self.recall_by_type,
                 "per_seed": self.per_seed,
                 "ablation_mean_over_seeds": abl,
                 "ablation_per_seed": self.ablation,
@@ -208,7 +317,7 @@ def _boot_indices(y: np.ndarray, n_boot: int, rng: np.random.Generator) -> np.nd
 def run_injected_anomaly_benchmark(
     detector_factory: Callable[..., Detector] | None = None,
     seeds: Sequence[int] = (0, 1, 2),
-    n_ref: int = 2000,
+    n_ref: int = 5000,
     n_test: int = 2000,
     anomaly_rate: float = 0.02,
     alpha: float = 0.01,
@@ -218,6 +327,8 @@ def run_injected_anomaly_benchmark(
     hidden: int = 64,
     max_new_tokens: int = 32,
     boot_seed: int = 0,
+    run_transform: Callable[[RunHandle], RunHandle] | None = None,
+    legacy: bool = False,
 ) -> BenchmarkReport:
     """Run the simulated injected-anomaly benchmark over ``seeds`` (see module docstring).
 
@@ -234,6 +345,9 @@ def run_injected_anomaly_benchmark(
     n_fresh : fresh clean rows per seed for the FPR measurement (default ``n_test``).
     hidden, max_new_tokens : generator parameters.
     boot_seed : base seed of the bootstrap generators.
+    run_transform : optional map applied to the reference, test and fresh runs before the
+        detector sees them (e.g. :func:`strip_generated_pools`); it must keep ``input_id``.
+    legacy : use the legacy (closed-vocabulary, NOT realistic) generator; regression only.
     """
     if not seeds:
         raise ValueError("seeds must not be empty")
@@ -254,23 +368,34 @@ def run_injected_anomaly_benchmark(
     pooled_flags = 0
     pooled_n = 0
     for seed in seeds:
-        bench = make_injected_anomaly_benchmark(
+        bench = _get_benchmark(
             n_ref=n_ref,
             n_test=n_test,
             anomaly_rate=anomaly_rate,
             seed=seed,
             hidden=hidden,
             max_new_tokens=max_new_tokens,
+            legacy=legacy,
         )
         fresh = (
             bench.fresh_clean
             if n_fresh == n_test
-            else make_fresh_clean(seed, n_ref, n_fresh, hidden, max_new_tokens)
+            else make_fresh_clean(seed, n_ref, n_fresh, hidden, max_new_tokens, legacy)
         )
+        ref_run, test_run = bench.reference, bench.test
+        if run_transform is not None:
+            ref_run, test_run, fresh = (
+                run_transform(ref_run),
+                run_transform(test_run),
+                run_transform(fresh),
+            )
         det = _call_factory(factory, seed)
-        det.fit(bench.reference)
-        res = det.score(bench.test).scores
+        det.fit(ref_run)
+        res = det.score(test_run).scores
         res_f = det.score(fresh).scores
+        close = getattr(det, "close", None)
+        if callable(close):
+            close()
         ids = res["input_id"].astype(str)
         y = bench.labels.loc[ids].to_numpy(dtype=bool)
         types = bench.anomaly_type.loc[ids].to_numpy()
@@ -293,12 +418,20 @@ def run_injected_anomaly_benchmark(
         if n_cal:
             k = math.floor(alpha * (n_cal + 1) + 1e-9)
             row["conformal_expected_fpr"] = k / (n_cal + 1)
+            if k > 0:
+                dist = sps.beta(k, n_cal + 1 - k)
+                row["conditional_fpr_q05"] = float(dist.ppf(0.05))
+                row["conditional_fpr_q95"] = float(dist.ppf(0.95))
+            else:
+                row["conditional_fpr_q05"] = row["conditional_fpr_q95"] = 0.0
         else:
             row["conformal_expected_fpr"] = None
+            row["conditional_fpr_q05"] = row["conditional_fpr_q95"] = None
         for t in ANOMALY_TYPES:
             m = types == t
             row[f"recall_{t}"] = float(flag[m].mean()) if m.any() else float("nan")
             row[f"n_{t}"] = int(m.sum())
+            row[f"k_{t}"] = int(flag[m].sum())
         rows.append(row)
         pooled_flags += int(flag_f.sum())
         pooled_n += int(flag_f.size)
@@ -367,10 +500,26 @@ def run_injected_anomaly_benchmark(
         fpr["conformal_expected_fpr"] = float(np.mean(exps))
         fpr["conformal_fpr_sd_per_seed"] = float(np.mean(sds))
         fpr["conformal_fpr_sd_of_seed_mean"] = float(math.sqrt(np.sum(np.square(sds))) / len(sds))
+        fpr["n_cal_per_seed"] = [int(c) for c in n_cals]
+        fpr["conditional_fpr_90pct_per_seed"] = [
+            [r["conditional_fpr_q05"], r["conditional_fpr_q95"]]
+            for _, r in per_seed.iterrows()
+            if r["n_cal"]
+        ]
         fpr["note"] = (
             "given n_cal calibration scores the realised FPR is Beta(k, n_cal+1-k) "
-            "distributed; conformal_fpr_sd_per_seed is its SD and dominates per-seed spread"
+            "distributed; conformal_fpr_sd_per_seed is its SD and dominates per-seed spread; "
+            "conditional_fpr_90pct_per_seed are its 5%/95% quantiles"
         )
+
+    recall_by_type: dict[str, dict[str, Any]] = {}
+    for t in ANOMALY_TYPES:
+        k_t, n_t = int(per_seed[f"k_{t}"].sum()), int(per_seed[f"n_{t}"].sum())
+        if n_t:
+            lo, hi = wilson_interval(k_t, n_t)
+            recall_by_type[t] = {"k": k_t, "n": n_t, "recall": k_t / n_t, "wilson95": [lo, hi]}
+        else:
+            recall_by_type[t] = {"k": 0, "n": 0, "recall": None, "wilson95": None}
 
     acc_auroc = aggregate["auroc"]["mean"] >= ACCEPTANCE["auroc_min"]
     acc_tpr = aggregate["tpr_at_1pct_fpr"]["mean"] >= ACCEPTANCE["tpr_at_1pct_fpr_min"]
@@ -399,11 +548,13 @@ def run_injected_anomaly_benchmark(
         "n_fresh_per_seed": n_fresh,
         "hidden": hidden,
         "max_new_tokens": max_new_tokens,
+        "generator": "legacy" if legacy else "realistic",
         "boot_seed": boot_seed,
+        "run_transform": getattr(run_transform, "__name__", None) if run_transform else None,
         "detector": type(det).__name__,
         "detector_params_last_seed": _detector_params(det),
     }
-    return BenchmarkReport(per_seed, aggregate, fpr, ablation, acceptance, config)
+    return BenchmarkReport(per_seed, aggregate, fpr, ablation, acceptance, config, recall_by_type)
 
 
 def _detector_params(det: Detector) -> dict[str, Any]:
@@ -416,3 +567,103 @@ def _detector_params(det: Detector) -> dict[str, Any]:
         elif isinstance(v, (tuple, list)) and all(isinstance(x, (int, str)) for x in v):
             out[k] = list(v)
     return out
+
+
+@dataclass(frozen=True)
+class Variant:
+    """One ablation configuration: extra detector keyword arguments and an optional run
+    transform (see :func:`run_injected_anomaly_benchmark`)."""
+
+    detector_kwargs: dict[str, Any] = field(default_factory=dict)
+    run_transform: Callable[[RunHandle], RunHandle] | None = None
+    description: str = ""
+
+
+#: Default ablation variants (docs/M2_SPEC.md, Amendment 1, item 5).
+ABLATION_VARIANTS: dict[str, Variant] = {
+    "default": Variant(description="default detector, gen_* pools available"),
+    "no_reference_vocab": Variant(
+        {"reference_vocab": False},
+        description="without the reference-vocabulary features (ref_oov_rate, ref_mean_surprisal)",
+    ),
+    "no_gen_pools": Variant(
+        run_transform=strip_generated_pools,
+        description="prompt-only activations; output side = HashingEmbedder over generated text",
+    ),
+}
+
+
+@dataclass
+class AblationReport:
+    """Result of :func:`run_ablation_suite` (SIMULATED outputs).
+
+    ``reports``: variant name -> :class:`BenchmarkReport`; ``table``: one row per variant with
+    mean AUROC / TPR@1%FPR (and bootstrap CIs), pooled fresh FPR, and pooled per-type recall.
+    """
+
+    reports: dict[str, BenchmarkReport]
+    table: pd.DataFrame
+    descriptions: dict[str, str] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-ready dict with the table and every variant's full report."""
+        return _jsonable(
+            {
+                "data": "SIMULATED outputs (no real model); see benchmarks/injected_anomalies.py",
+                "table": self.table,
+                "descriptions": self.descriptions,
+                "reports": {k: r.to_dict() for k, r in self.reports.items()},
+            }
+        )
+
+    def to_json(self, indent: int | None = 2) -> str:
+        """Serialise :meth:`to_dict` to a JSON string."""
+        return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
+
+
+def _table_row(name: str, rep: BenchmarkReport) -> dict[str, Any]:
+    ag = rep.aggregate
+    row: dict[str, Any] = {"variant": name}
+    for m in ("auroc", "tpr_at_1pct_fpr"):
+        row[m] = ag[m]["mean"]
+        row[f"{m}_ci95"] = [ag[m]["ci_low"], ag[m]["ci_high"]]
+    row["fpr_pooled"] = rep.fpr["pooled_rate"]
+    row["fpr_pooled_ci95"] = rep.fpr["pooled_ci95_clopper_pearson"]
+    for t, d in rep.recall_by_type.items():
+        row[f"recall_{t}"] = d["recall"]
+        row[f"recall_{t}_wilson95"] = d["wilson95"]
+    row["acceptance_all_pass"] = rep.acceptance["all_pass"]
+    return row
+
+
+def run_ablation_suite(
+    seeds: Sequence[int] = (0, 1, 2),
+    variants: dict[str, Variant] | None = None,
+    detector_kwargs: dict[str, Any] | None = None,
+    **benchmark_kwargs: Any,
+) -> AblationReport:
+    """Run :func:`run_injected_anomaly_benchmark` for every variant on the same seeds.
+
+    Each variant's detector is ``AnomalousOutputDetector(seed=seed, **detector_kwargs,
+    **variant.detector_kwargs)``; ``benchmark_kwargs`` go to the benchmark (``n_ref``,
+    ``n_test``, ``alpha``, ...). The simulated runs are generated once per seed (cached).
+    """
+    from ..detectors.anomalous_output import AnomalousOutputDetector
+
+    variants = dict(ABLATION_VARIANTS if variants is None else variants)
+    if not variants:
+        raise ValueError("variants must not be empty")
+    base = dict(detector_kwargs or {})
+    reports: dict[str, BenchmarkReport] = {}
+    for name, var in variants.items():
+        kw = {**base, **var.detector_kwargs}
+
+        def factory(seed: int, kw: dict[str, Any] = kw) -> Detector:
+            return AnomalousOutputDetector(seed=seed, **kw)
+
+        reports[name] = run_injected_anomaly_benchmark(
+            factory, seeds=seeds, run_transform=var.run_transform, **benchmark_kwargs
+        )
+        reports[name].config["variant"] = name
+    table = pd.DataFrame([_table_row(k, r) for k, r in reports.items()])
+    return AblationReport(reports, table, {k: v.description for k, v in variants.items()})

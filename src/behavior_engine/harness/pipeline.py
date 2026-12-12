@@ -28,7 +28,7 @@ from ..core.types import ProbeSet, RunManifest
 from ..probes import ProbeLibrary
 from ..store import ActivationStore, new_run_id
 from .loader import LoadedModel, load_model
-from .runner import _eos_ids, run_inference
+from .runner import _eos_ids, run_inference, stored_pools
 
 _CUBLAS_ENV = "CUBLAS_WORKSPACE_CONFIG"
 
@@ -143,7 +143,8 @@ def execute_run(
 
     ``loaded`` lets callers reuse a model across runs; it must match ``config.model``.
     ``progress(done, total)`` counts inputs summed over passes (scoring, then generation
-    if enabled), so ``total`` is ``n`` or ``2n``.
+    if enabled, then the teacher-forced generated-text pass if ``capture.generated_pools``), so
+    ``total`` is ``n``, ``2n`` or ``3n``.
     """
     config.validate()
     probe_set = resolve_probe_set(config, probes)
@@ -168,7 +169,7 @@ def execute_run(
         n_hidden_states=loaded.n_hidden_states,
         layer_keys={},
         hidden_sizes={},
-        pools=list(config.capture.pools) if config.capture.layers else [],
+        pools=stored_pools(config),
         per_token_input_indices=[],
         created_at=datetime.now(UTC).isoformat(timespec="seconds"),
         environment=_environment(loaded, config),

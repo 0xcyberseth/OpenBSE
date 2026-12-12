@@ -173,3 +173,39 @@ def test_tracker_failure_after_complete_does_not_fail_run(env, tiny_models):
             _cfg(tiny_models["bert"], "bert"), store=store, probes=lib, tracker=Broken()
         )
     assert store.open(run_id).manifest.status == "complete"
+
+
+@pytest.mark.parametrize("arch", ["gpt2", "llama"])
+def test_generated_pools_end_to_end(env, tiny_models, arch):
+    store, lib, _ = env
+    capture = CaptureSpec(
+        layers=(1, -1), pools=("mean", "last"), generated_pools=("mean", "last"), per_token_inputs=2
+    )
+    cfg = _cfg(tiny_models[arch], arch, capture=capture)
+    run_id = execute_run(cfg, store=store, probes=lib)
+    h = store.open(run_id)
+    m = h.manifest
+    assert m.status == "complete"
+    assert m.pools == ["mean", "last", "gen_mean", "gen_last"]
+    assert m.hidden_sizes == {"hs_001": 32, "hs_003": 32}
+    gen = store.load(run_id, layers=[-1], pool="gen_mean")
+    prompt = store.load(run_id, layers=[-1], pool="mean")
+    assert set(gen) == {"hs_003"} and gen["hs_003"].shape == (32, 32)
+    assert np.isfinite(gen["hs_003"]).all()
+    assert not np.allclose(gen["hs_003"], prompt["hs_003"], atol=1e-3)
+    assert h.activations(1, "gen_last").shape == (32, 32)
+    # per-token rows stay prompt-only
+    out = h.outputs()
+    for i in m.per_token_input_indices:
+        assert h.per_token("hs_003").get(i).shape[0] == out.loc[i, "n_tokens"]
+    # reproducible through the store
+    h2 = store.open(execute_run(cfg, store=store, probes=lib))
+    _assert_runs_identical(h, h2)
+
+
+def test_manifest_pools_without_generated_pools(env, tiny_models):
+    store, lib, _ = env
+    run_id = execute_run(_cfg(tiny_models["gpt2"], "gpt2"), store=store, probes=lib)
+    assert store.open(run_id).manifest.pools == ["mean", "last"]
+    with pytest.raises(KeyError):
+        store.load(run_id, layers=[-1], pool="gen_mean")

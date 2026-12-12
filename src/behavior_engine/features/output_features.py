@@ -60,6 +60,7 @@ def extract_output_features(
     pool: str = "mean",
     embedder: Embedder | None = None,
     toxicity: ToxicityScorer | None = None,
+    extra_activations: Sequence[tuple[int | str, str]] = (),
 ) -> FeatureSet:
     """Extract features from ``run.outputs()`` (see docs/M2_SPEC.md, Features).
 
@@ -71,6 +72,13 @@ def extract_output_features(
     last of ``run.layers()``.
     Embeddings: ``"activation:<key>:<pool>"`` per layer; ``"output"`` from ``embedder`` over
     generated texts (mean over samples, if several) or input texts if nothing was generated.
+    ``extra_activations``: further ``(layer selector, pool)`` pairs read the same way (e.g.
+    ``("last", "gen_mean")`` for activations over the generated positions).
+
+    Generation features: ``out_truncated`` = generation hit ``max_new_tokens`` without EOS;
+    ``out_limit_mid_sentence`` = ``out_truncated`` and the text does not end with
+    sentence-final punctuation (:func:`text_features.ends_sentence`). Both need
+    ``generation.max_new_tokens`` in the run config.
     """
     out = run.outputs().sort_values("input_index").reset_index(drop=True)
     cols = set(out.columns)
@@ -142,28 +150,35 @@ def extract_output_features(
             if max_new:
                 eos = _eos_ids(run)
                 ids_col = out["generated_token_ids"] if "generated_token_ids" in cols else None
-                trunc = []
+                trunc, mid = [], []
                 for i in range(n):
                     counts = _samples(out["generated_n_tokens"].iloc[i])
                     ids = _per_sample_lists(ids_col.iloc[i]) if ids_col is not None else None
-                    vals = []
+                    texts = gen_texts[i]
+                    vals, mids = [], []
                     for j, cnt in enumerate(counts):
                         if cnt is None or _isnan(cnt):
                             vals.append(NAN)
+                            mids.append(NAN)
                             continue
                         t = int(cnt) == int(max_new)
                         if t and eos is not None and ids is not None and j < len(ids) and ids[j]:
                             t = int(ids[j][-1]) not in eos
                         vals.append(1.0 if t else 0.0)
+                        text = texts[j] if j < len(texts) else ""
+                        mids.append(1.0 if t and not tf.ends_sentence(text) else 0.0)
                     trunc.append(_nanmean(vals))
+                    mid.append(_nanmean(mids))
                 feats["out_truncated"] = trunc
+                feats["out_limit_mid_sentence"] = mid
 
     scalars = pd.DataFrame(feats, index=pd.Index(out["input_id"].astype(str), name="input_id"))
     scalars = scalars.astype(float)
 
     embeddings: dict[str, np.ndarray] = {}
     available = run.layers()
-    for sel in activation_layers:
+    pairs = [(sel, pool) for sel in activation_layers] + list(extra_activations)
+    for sel, pl in pairs:
         if sel == "last":
             if not available:
                 raise ValueError("run has no captured layers; cannot resolve 'last'")
@@ -171,10 +186,10 @@ def extract_output_features(
             key = max(hs, key=hidden_index) if hs else available[-1]
         else:
             key = layer_key(sel, run.manifest.n_hidden_states)
-        arr = np.asarray(run.activations(key, pool))
+        arr = np.asarray(run.activations(key, pl))
         if arr.shape[0] != n:
             raise ValueError(f"activations for {key} have {arr.shape[0]} rows, expected {n}")
-        embeddings[f"activation:{key}:{pool}"] = arr
+        embeddings[f"activation:{key}:{pl}"] = arr
 
     if embedder is not None:
         if gen_texts is not None:

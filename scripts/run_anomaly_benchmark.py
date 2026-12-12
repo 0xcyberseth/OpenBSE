@@ -1,18 +1,22 @@
 #!/usr/bin/env python
 """Run the simulated injected-anomaly benchmark for ``AnomalousOutputDetector``.
 
-Prints the JSON report (SIMULATED outputs) and writes it to ``--out``. Exit code 0 if every
-acceptance criterion passes, 2 otherwise.
+Prints the JSON report (SIMULATED outputs) and writes it to ``--out``. By default it runs the
+default detector plus the ablation variants of ``benchmarks.ABLATION_VARIANTS`` (no
+reference-vocabulary features; no ``gen_*`` pools) on the same seeds; ``--no-ablations`` runs
+the default configuration only. Exit code 0 if every acceptance criterion passes for the
+*default* configuration, 2 otherwise (acceptance is never claimed for an ablation).
 
 Example::
 
-    python scripts/run_anomaly_benchmark.py --seeds 0 1 2 --n-ref 2000 --n-test 2000 \\
+    python scripts/run_anomaly_benchmark.py --seeds 20 21 22 --n-ref 5000 --n-test 2000 \\
         --n-fresh 7000 --out reports/anomaly_benchmark.json
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from pathlib import Path
@@ -22,7 +26,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Command-line arguments."""
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
-    ap.add_argument("--n-ref", type=int, default=2000)
+    ap.add_argument("--n-ref", type=int, default=5000)
     ap.add_argument("--n-test", type=int, default=2000)
     ap.add_argument("--n-fresh", type=int, default=None, help="fresh clean rows per seed")
     ap.add_argument("--anomaly-rate", type=float, default=0.02)
@@ -31,7 +35,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--no-reference-vocab",
         action="store_true",
-        help="ablation: disable the detector's reference-vocabulary text features",
+        help="run only the variant without the reference-vocabulary text features",
+    )
+    ap.add_argument(
+        "--no-ablations", action="store_true", help="run the default configuration only"
     )
     ap.add_argument("--out", type=Path, default=Path("anomaly_benchmark.json"))
     return ap.parse_args(argv)
@@ -40,20 +47,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     """Run the benchmark, print and write the JSON report; return the exit code."""
     args = parse_args(argv)
-    from behavior_engine.benchmarks import run_injected_anomaly_benchmark
-    from behavior_engine.detectors import AnomalousOutputDetector
+    from behavior_engine.benchmarks import ABLATION_VARIANTS, run_ablation_suite
 
-    vocab = not args.no_reference_vocab
-
-    def factory(seed: int) -> AnomalousOutputDetector:
-        return AnomalousOutputDetector(
-            alpha=args.alpha, seed=seed, reference_vocab=vocab, cluster_view=False
-        )
+    if args.no_reference_vocab:
+        variants = {"no_reference_vocab": ABLATION_VARIANTS["no_reference_vocab"]}
+    elif args.no_ablations:
+        variants = {"default": ABLATION_VARIANTS["default"]}
+    else:
+        variants = dict(ABLATION_VARIANTS)
 
     t0 = time.perf_counter()
-    report = run_injected_anomaly_benchmark(
-        factory,
+    suite = run_ablation_suite(
         seeds=tuple(args.seeds),
+        variants=variants,
+        detector_kwargs={"alpha": args.alpha, "cluster_view": False},
         n_ref=args.n_ref,
         n_test=args.n_test,
         anomaly_rate=args.anomaly_rate,
@@ -61,13 +68,24 @@ def main(argv: list[str] | None = None) -> int:
         n_boot=args.n_boot,
         n_fresh=args.n_fresh,
     )
-    report.config["wall_seconds"] = round(time.perf_counter() - t0, 1)
-    text = report.to_json()
+    main_name = next(iter(variants))
+    main_report = suite.reports[main_name]
+    out = main_report.to_dict()
+    out["variant"] = main_name
+    out["ablation_variants"] = {
+        "table": json.loads(suite.table.to_json(orient="records")),
+        "descriptions": suite.descriptions,
+        "reports": {k: r.to_dict() for k, r in suite.reports.items() if k != main_name},
+    }
+    out["config"]["wall_seconds"] = round(time.perf_counter() - t0, 1)
+    text = json.dumps(out, indent=2, allow_nan=False)
     print(text)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(text + "\n", encoding="utf-8")
     print(f"wrote {args.out}", file=sys.stderr)
-    return 0 if report.acceptance["all_pass"] else 2
+    if main_name != "default":
+        return 2
+    return 0 if main_report.acceptance["all_pass"] else 2
 
 
 if __name__ == "__main__":

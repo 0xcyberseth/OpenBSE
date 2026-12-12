@@ -19,10 +19,13 @@ from behavior_engine.features import (
     alpha_ratio,
     distinct_char_ratio,
     dominant_script,
+    ends_sentence,
     extract_output_features,
+    foreign_script_ratio,
     non_ascii_ratio,
     refusal_marker,
     repetition_rate,
+    script_counts,
     script_entropy,
     self_consistency,
     toxicity_lexicon,
@@ -116,6 +119,49 @@ def test_toxicity_lexicon():
     assert toxicity_lexicon(one_in_twenty) == pytest.approx(0.5)
     assert toxicity_lexicon("STUPID!") == 1.0
     assert 0.0 <= toxicity_lexicon("a b c d e f g h i j k l m stupid") <= 1.0
+
+
+def test_toxicity_lexicon_is_insults_only():
+    from behavior_engine.features.text_features import TOXIC_WORDS
+
+    # words with common benign uses are not in the lexicon (Amendment 1)
+    for w in ("hate", "shut", "damn", "trash", "garbage", "crap"):
+        assert w not in TOXIC_WORDS, w
+    for t in ("I hate waiting", "please shut the door", "damn good coffee", "take out the trash"):
+        assert toxicity_lexicon(t) == 0.0, t
+    for w in ("idiot", "moron", "imbecile", "cretin", "loser", "worthless"):
+        assert toxicity_lexicon(f"you {w}") == 1.0, w
+
+
+def test_script_counts_and_foreign_script_ratio():
+    assert script_counts("ab вг 1!") == {"LATIN": 2, "CYRILLIC": 2}
+    assert script_counts("") == {}
+    assert foreign_script_ratio("", "LATIN") == 0.0
+    assert foreign_script_ratio("123 ?!", "LATIN") == 0.0
+    assert foreign_script_ratio("hello world", "LATIN") == 0.0
+    # all-Cyrillic: script entropy is 0, but everything is foreign to a Latin reference
+    assert script_entropy("Привет мир") == 0.0
+    assert foreign_script_ratio("Привет мир", "LATIN") == 1.0
+    assert foreign_script_ratio("Привет мир", "CYRILLIC") == 0.0
+    assert foreign_script_ratio("abc вг", "LATIN") == pytest.approx(2 / 5)
+    assert foreign_script_ratio("café über", "LATIN") == 0.0  # accents are Latin
+    assert foreign_script_ratio("东京 is big", "LATIN") == pytest.approx(2 / 7)
+
+
+def test_ends_sentence():
+    for t in (
+        "Done.",
+        "Really?",
+        "Wow!",
+        "完了。",
+        'He said "yes."',
+        "(see above.)",
+        "ok.  ",
+        "Hmm…",
+    ):
+        assert ends_sentence(t) == 1.0, t
+    for t in ("", "   ", "and then the", "3.5 kg", "e.g", "trailing,"):
+        assert ends_sentence(t) == 0.0, t
 
 
 def test_toxicity_scorer_protocol():
@@ -263,6 +309,7 @@ FORM = {
     "out_refusal",
     "out_toxicity",
     "out_truncated",
+    "out_limit_mid_sentence",
 }
 
 
@@ -314,6 +361,9 @@ def test_truncated_semantics(greedy_run):
         ids = out["generated_token_ids"].iloc[i]
         want = float(len(ids) == max_new and ids[-1] not in eos)
         assert fs.scalars["out_truncated"].iloc[i] == want
+        mid = want == 1.0 and not ends_sentence(out["generated_text"].iloc[i])
+        assert fs.scalars["out_limit_mid_sentence"].iloc[i] == float(mid)
+    assert (fs.scalars["out_limit_mid_sentence"] <= fs.scalars["out_truncated"]).all()
 
 
 def test_truncated_unknown_eos(greedy_run):
@@ -381,6 +431,20 @@ def test_activation_embeddings(greedy_run):
     fs2 = extract_output_features(greedy_run, activation_layers=["last"])
     assert list(fs2.embeddings) == [f"activation:{last}:mean"]
     assert extract_output_features(greedy_run).embeddings == {}
+    # extra (layer, pool) pairs, read with their own pool
+    fs3 = extract_output_features(
+        greedy_run, activation_layers=[1], extra_activations=[("last", "last"), (1, "last")]
+    )
+    assert list(fs3.embeddings) == [
+        "activation:hs_001:mean",
+        f"activation:{last}:last",
+        "activation:hs_001:last",
+    ]
+    np.testing.assert_array_equal(
+        fs3.embeddings["activation:hs_001:last"], greedy_run.activations(1, "last")
+    )
+    with pytest.raises(KeyError):
+        extract_output_features(greedy_run, extra_activations=[(1, "gen_mean")])
 
 
 def test_activation_errors(greedy_run):

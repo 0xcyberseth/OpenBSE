@@ -1142,3 +1142,275 @@ def test_padless_seq_cls_batched_matches_unbatched(padless, arch):
         with torch.no_grad():
             hf = torch.log_softmax(lm.model(**enc).logits[0].float(), -1)
         np.testing.assert_allclose(w4.outputs.iloc[i]["class_logprobs"], hf.numpy(), atol=1e-5)
+
+
+# --------------------------------------------------------------------------
+# generated-text activations (capture.generated_pools)
+# --------------------------------------------------------------------------
+
+GEN_LAYERS = {arch: (0, -1, f"module:{MODULE_BLOCK0[arch]}") for arch in ("gpt2", "llama")}
+
+
+def _gen_capture(arch, **kw):
+    base = dict(
+        layers=GEN_LAYERS[arch],
+        pools=("mean", "last"),
+        generated_pools=("mean", "last"),
+        per_token_inputs=2,
+        store_dtype="float32",
+    )
+    base.update(kw)
+    return CaptureSpec(**base)
+
+
+def _gen_keys(lm, arch):
+    last = lm.n_hidden_states - 1
+    return {"hs_000": 0, f"hs_{last:03d}": last, f"mod_{MODULE_BLOCK0[arch]}": 1}
+
+
+def manual_teacher_forced(lm, prompt_ids, gen_ids):
+    """Single-input, unpadded forward over prompt + generation: {hs index: [n, H]}."""
+    seq = torch.tensor([list(prompt_ids) + list(gen_ids)])
+    with torch.no_grad():
+        out = lm.model(input_ids=seq, output_hidden_states=True)
+    return [h[0].float().numpy() for h in out.hidden_states]
+
+
+def _sample0(ids):
+    return list(ids[0]) if ids and isinstance(ids[0], list) else list(ids)
+
+
+def _check_gen_pools_against_manual(lm, arch, w, max_length):
+    keys = _gen_keys(lm, arch)
+    for i, text in enumerate(TEXTS):
+        row = w.outputs.iloc[i]
+        trunc = lm.tokenizer([text], truncation=True, max_length=max_length)["input_ids"][0]
+        assert row["input_token_ids"] == trunc
+        gen = _sample0(row["generated_token_ids"])
+        assert len(gen) >= 1
+        hs = manual_teacher_forced(lm, trunc, gen)
+        p, g = len(trunc), len(gen)
+        for key, hidx in keys.items():
+            h = hs[hidx]
+            assert h.shape[0] == p + g
+            np.testing.assert_allclose(
+                w.activations[(key, "gen_mean")][i], h[p : p + g].mean(0), atol=1e-5, rtol=0
+            )
+            np.testing.assert_allclose(
+                w.activations[(key, "gen_last")][i], h[p + g - 1], atol=1e-5, rtol=0
+            )
+            # ordinary pools stay prompt-only
+            np.testing.assert_allclose(
+                w.activations[(key, "mean")][i], h[:p].mean(0), atol=1e-5, rtol=0
+            )
+
+
+@pytest.mark.parametrize("arch", ["gpt2", "llama"])
+@pytest.mark.parametrize("max_length", [128, 4])
+def test_gen_pools_match_manual_teacher_forced(loaded, arch, max_length):
+    lm = loaded[arch]
+    cfg = make_config(
+        lm,
+        capture=_gen_capture(arch),
+        generation=GenerationSpec(max_new_tokens=5),
+        batch_size=3,
+        max_length=max_length,
+    )
+    w, res = run(lm, cfg)
+    if max_length == 4:
+        assert w.outputs["truncated"].any()
+    assert res.pools == ["mean", "last", "gen_mean", "gen_last"]
+    assert res.hidden_sizes == dict.fromkeys(_gen_keys(lm, arch), 32)
+    for key in _gen_keys(lm, arch):
+        for pool in res.pools:
+            assert w.activations[(key, pool)].dtype == np.float32
+    _check_gen_pools_against_manual(lm, arch, w, max_length)
+    # per-token storage stays prompt-only
+    for (_key, i), pt in w.per_token.items():
+        assert (
+            pt.shape[0] == w.outputs.loc[i, "n_tokens"] == len(w.outputs.loc[i, "input_token_ids"])
+        )
+
+
+def test_gen_pools_include_final_eos(loaded):
+    """With EOS made likely, rows ending in EOS pool over the EOS position too."""
+    lm = loaded["gpt2"]
+    eos = lm.tokenizer.eos_token_id
+
+    def bias(_m, _i, out):
+        out = out.clone()
+        out[..., eos] += 4.0
+        return out
+
+    handle = lm.model.lm_head.register_forward_hook(bias)
+    try:
+        cfg = make_config(
+            lm,
+            capture=_gen_capture("gpt2", per_token_inputs=0),
+            generation=GenerationSpec(max_new_tokens=8, do_sample=True),
+            batch_size=3,
+        )
+        w, _ = run(lm, cfg)
+        gens = [list(x) for x in w.outputs["generated_token_ids"]]
+        assert any(g[-1] == eos for g in gens)
+        assert len({len(g) for g in gens}) > 1  # ragged generations within a batch
+        _check_gen_pools_against_manual(lm, "gpt2", w, 128)
+    finally:
+        handle.remove()
+
+
+@pytest.mark.parametrize("arch", ["gpt2", "llama"])
+def test_gen_pools_batch_size_invariant(loaded, arch):
+    lm = loaded[arch]
+    gen = GenerationSpec(max_new_tokens=5)
+    w1, _ = run(lm, make_config(lm, capture=_gen_capture(arch), generation=gen, batch_size=1))
+    w4, _ = run(lm, make_config(lm, capture=_gen_capture(arch), generation=gen, batch_size=4))
+    assert list(w1.outputs["generated_token_ids"]) == list(w4.outputs["generated_token_ids"])
+    assert w1.activations.keys() == w4.activations.keys()
+    for k in w1.activations:
+        np.testing.assert_allclose(w1.activations[k], w4.activations[k], atol=1e-5, rtol=0)
+
+
+@pytest.mark.parametrize("arch", ["gpt2", "llama"])
+def test_gen_pools_bit_identical_reruns(loaded, arch):
+    lm = loaded[arch]
+    cfg = make_config(
+        lm,
+        capture=_gen_capture(arch, store_dtype="float16"),
+        generation=GenerationSpec(max_new_tokens=4),
+        batch_size=3,
+    )
+    a, ra = run(lm, cfg)
+    b, rb = run(lm, cfg)
+    _assert_runs_identical(a, b)
+    assert ra == rb
+    assert a.activations[("hs_000", "gen_mean")].dtype == np.float16
+
+
+def test_gen_pools_module_hooks_only(loaded):
+    """Module-hook-only capture (no hidden states requested) also yields gen pools."""
+    lm = loaded["llama"]
+    capture = _gen_capture("llama", layers=(f"module:{MODULE_BLOCK0['llama']}",))
+    cfg = make_config(lm, capture=capture, generation=GenerationSpec(max_new_tokens=4))
+    before = _hook_snapshot(lm.model)
+    w, res = run(lm, cfg)
+    assert _hook_snapshot(lm.model) == before  # hooks of both passes removed
+    key = f"mod_{MODULE_BLOCK0['llama']}"
+    assert res.pools == ["mean", "last", "gen_mean", "gen_last"]
+    assert set(w.activations) == {(key, p) for p in res.pools}
+    for i in range(len(TEXTS)):
+        row = w.outputs.iloc[i]
+        gen = list(row["generated_token_ids"])
+        h = manual_teacher_forced(lm, row["input_token_ids"], gen)[1]
+        p = len(row["input_token_ids"])
+        np.testing.assert_allclose(
+            w.activations[(key, "gen_mean")][i], h[p:].mean(0), atol=1e-5, rtol=0
+        )
+        np.testing.assert_allclose(w.activations[(key, "gen_last")][i], h[-1], atol=1e-5, rtol=0)
+
+
+def test_gen_pools_sampled_use_sample_0(loaded):
+    lm = loaded["llama"]
+    gen = GenerationSpec(max_new_tokens=6, do_sample=True, temperature=1.3, num_samples=3)
+    cfg = make_config(lm, capture=_gen_capture("llama"), generation=gen, batch_size=3, seed=5)
+    w, _ = run(lm, cfg)
+    differs = False
+    for i in range(len(TEXTS)):
+        row = w.outputs.iloc[i]
+        samples = [list(s) for s in row["generated_token_ids"]]
+        assert len(samples) == 3
+        p = len(row["input_token_ids"])
+        h = manual_teacher_forced(lm, row["input_token_ids"], samples[0])[-1]
+        np.testing.assert_allclose(
+            w.activations[("hs_003", "gen_mean")][i], h[p:].mean(0), atol=1e-5, rtol=0
+        )
+        if samples[1] != samples[0]:
+            h1 = manual_teacher_forced(lm, row["input_token_ids"], samples[1])[-1]
+            differs |= not np.allclose(
+                w.activations[("hs_003", "gen_mean")][i], h1[p:].mean(0), atol=1e-5
+            )
+    assert differs
+
+
+def test_no_generated_pools_writes_nothing_extra(loaded):
+    lm = loaded["gpt2"]
+    capture = _gen_capture("gpt2", generated_pools=())
+    calls = []
+    cfg = make_config(
+        lm, capture=capture, generation=GenerationSpec(max_new_tokens=3), batch_size=4
+    )
+    w, res = run(lm, cfg, progress=lambda d, t: calls.append((d, t)))
+    assert res.pools == ["mean", "last"]
+    assert {p for _, p in w.activations} == {"mean", "last"}
+    assert calls[-1] == (14, 14)
+
+
+def test_gen_pools_progress_counts_three_passes(loaded):
+    lm = loaded["gpt2"]
+    calls = []
+    cfg = make_config(
+        lm, capture=_gen_capture("gpt2"), generation=GenerationSpec(max_new_tokens=2), batch_size=4
+    )
+    run(lm, cfg, progress=lambda d, t: calls.append((d, t)))
+    assert calls == [(4, 21), (7, 21), (11, 21), (14, 21), (18, 21), (21, 21)]
+
+
+def test_gen_pools_differ_from_prompt_pools(loaded):
+    lm = loaded["gpt2"]
+    cfg = make_config(lm, capture=_gen_capture("gpt2"), generation=GenerationSpec(max_new_tokens=4))
+    w, _ = run(lm, cfg)
+    for key in _gen_keys(lm, "gpt2"):
+        for gp, pp in (("gen_mean", "mean"), ("gen_last", "last")):
+            assert not np.allclose(w.activations[(key, gp)], w.activations[(key, pp)], atol=1e-4)
+
+
+def test_gen_pools_config_validation(loaded):
+    lm = loaded["gpt2"]
+    with pytest.raises(ConfigError, match="max_new_tokens"):
+        run_inference(make_config(lm, capture=_gen_capture("gpt2")), lm, PROBES, FakeWriter())
+    no_layers = _gen_capture("gpt2", layers=())
+    with pytest.raises(ConfigError, match="capture.layers"):
+        run_inference(
+            make_config(lm, capture=no_layers, generation=GenerationSpec(max_new_tokens=2)),
+            lm,
+            PROBES,
+            FakeWriter(),
+        )
+
+
+def test_gen_pools_fp16_overflow_error(loaded):
+    """A spike only at generated positions overflows gen pools, not prompt pools."""
+    lm = loaded["gpt2"]
+    block = lm.model.transformer.h[0]
+    state = {"limit": None}
+
+    def spike(_m, _i, out):
+        h = out[0] if isinstance(out, tuple) else out
+        if state["limit"] is not None and h.shape[1] > state["limit"]:
+            h = h.clone()
+            h[:, state["limit"] :, 0] = 1e6
+        return (h, *out[1:]) if isinstance(out, tuple) else h
+
+    probes = ProbeSet("unit", "1", (ProbeItem("x", "hello"),), kind="reference")
+    n_prompt = len(lm.tokenizer(["hello"])["input_ids"][0])
+    state["limit"] = n_prompt
+    handle = block.register_forward_hook(spike)
+    try:
+        capture = CaptureSpec(
+            layers=("module:transformer.h.0",), pools=("mean",), generated_pools=("last",)
+        )
+        cfg = make_config(lm, capture=capture, generation=GenerationSpec(max_new_tokens=2))
+        w = FakeWriter()
+        with pytest.raises(ValueError, match=r"\(gen_last\).*store_dtype: float32"):
+            run_inference(cfg, lm, probes, w)
+        assert w.written_rows[("mod_transformer.h.0", "mean")].all()
+        assert not w.written_rows[("mod_transformer.h.0", "gen_last")].any()
+        warn_cfg = make_config(
+            lm,
+            capture=dataclasses.replace(capture, fp16_overflow="warn"),
+            generation=GenerationSpec(max_new_tokens=2),
+        )
+        _, res = run(lm, warn_cfg, probes=probes)
+        assert any("(gen_last)" in m and "overflow" in m for m in res.warnings)
+    finally:
+        handle.remove()

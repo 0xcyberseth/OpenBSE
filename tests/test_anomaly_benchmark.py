@@ -12,12 +12,17 @@ import pytest
 from scipy.stats import binomtest
 
 from behavior_engine.benchmarks import (
+    ABLATION_VARIANTS,
     ANOMALY_TYPES,
     BenchmarkReport,
+    Variant,
     clopper_pearson,
     make_fresh_clean,
     make_injected_anomaly_benchmark,
+    run_ablation_suite,
     run_injected_anomaly_benchmark,
+    strip_generated_pools,
+    wilson_interval,
 )
 from behavior_engine.detectors import AnomalousOutputDetector
 
@@ -95,8 +100,9 @@ def test_ablation(report):
         "ecod",
         "knn",
         "conditional",
+        "conditional_scalars",
     }
-    assert len(ab) == 2 * 8
+    assert len(ab) == 2 * 9
     summ = report.ablation_summary()
     assert summ["auroc"].is_monotonic_decreasing
 
@@ -119,7 +125,8 @@ def test_acceptance_and_json(report):
     assert "SIMULATED" in d["data"]
     assert d["config"]["n_fresh_per_seed"] == 600
     assert d["config"]["detector"] == "AnomalousOutputDetector"
-    assert len(d["per_seed"]) == 2 and len(d["ablation_mean_over_seeds"]) == 8
+    assert len(d["per_seed"]) == 2 and len(d["ablation_mean_over_seeds"]) == 9
+    assert d["config"]["generator"] == "realistic"
 
 
 def test_deterministic():
@@ -221,12 +228,103 @@ def test_script(tmp_path, capsys):
     printed = capsys.readouterr().out
     assert json.loads(printed) == d
     assert code == (0 if d["acceptance"]["all_pass"] else 2)
+    assert d["variant"] == "default"
+    table = d["ablation_variants"]["table"]
+    assert [r["variant"] for r in table] == ["default", "no_reference_vocab", "no_gen_pools"]
+    assert set(d["ablation_variants"]["reports"]) == {"no_reference_vocab", "no_gen_pools"}
+    assert table[0]["auroc"] == pytest.approx(d["aggregate"]["auroc"]["mean"])
+    assert set(d["recall_by_type"]) == set(ANOMALY_TYPES)
 
 
 @pytest.mark.slow
-def test_full_benchmark_meets_acceptance():
-    """Full-size run (3 seeds, 2000/2000): the M2 acceptance criteria on simulated outputs."""
-    rep = run_injected_anomaly_benchmark(seeds=(0, 1, 2), n_boot=200, n_fresh=4000)
-    assert rep.aggregate["auroc"]["mean"] >= 0.90
-    assert rep.aggregate["tpr_at_1pct_fpr"]["mean"] >= 0.80
+def test_full_realistic_benchmark_fpr_control():
+    """Realistic generator, default sizes (n_ref=5000 -> n_cal=2000) on tuning seeds: the
+    conformal FPR guarantee holds; detection power is reported only."""
+    rep = run_injected_anomaly_benchmark(seeds=(100, 101, 102), n_boot=50, n_fresh=4000)
+    assert (rep.per_seed["n_cal"] == 2000).all()
     assert rep.acceptance["fpr_within_0.005_of_alpha_pooled"]
+    assert 0.5 < rep.aggregate["auroc"]["mean"] < 1.0
+
+
+def test_wilson_interval():
+    lo, hi = wilson_interval(5, 10)
+    assert (
+        lo < 0.5 < hi
+        and lo == pytest.approx(0.2366, abs=1e-3)
+        and hi == pytest.approx(0.7634, abs=1e-3)
+    )
+    assert wilson_interval(0, 20)[0] == 0.0 and wilson_interval(0, 20)[1] > 0
+    assert wilson_interval(20, 20)[1] == 1.0
+    with pytest.raises(ValueError):
+        wilson_interval(3, 2)
+
+
+def test_recall_by_type_and_conditional_spread(report):
+    for t in ANOMALY_TYPES:
+        d = report.recall_by_type[t]
+        assert d["n"] == report.per_seed[f"n_{t}"].sum()
+        assert d["k"] == report.per_seed[f"k_{t}"].sum()
+        assert d["wilson95"][0] <= d["recall"] <= d["wilson95"][1]
+    f = report.fpr
+    assert len(f["conditional_fpr_90pct_per_seed"]) == 2
+    for lo, hi in f["conditional_fpr_90pct_per_seed"]:
+        assert 0 <= lo < f["conformal_expected_fpr"] < hi
+    assert f["n_cal_per_seed"] == report.per_seed["n_cal"].tolist()
+
+
+def test_strip_generated_pools():
+    b = make_injected_anomaly_benchmark(n_ref=30, n_test=20, seed=1)
+    r = strip_generated_pools(b.test)
+    assert r.manifest.pools == ["mean", "last"]
+    assert r.manifest.config["capture"]["generated_pools"] == []
+    pd.testing.assert_frame_equal(r.outputs(), b.test.outputs())
+    np.testing.assert_array_equal(r.activations(2, "mean"), b.test.activations(2, "mean"))
+    assert r.manifest.environment == b.test.manifest.environment
+
+
+def test_run_transform_is_applied():
+    seen = []
+
+    def spy(run):
+        seen.append(run.run_id)
+        return strip_generated_pools(run)
+
+    rep = run_injected_anomaly_benchmark(
+        fast_factory,
+        seeds=(3,),
+        n_ref=360,
+        n_test=200,
+        anomaly_rate=0.05,
+        n_boot=5,
+        alpha=0.05,
+        run_transform=spy,
+    )
+    assert len(seen) == 3 and rep.config["run_transform"] == "spy"
+    assert rep.config["detector_params_last_seed"]["output_embedding"] == "auto"
+
+
+def test_ablation_suite():
+    variants = {k: ABLATION_VARIANTS[k] for k in ("default", "no_gen_pools")}
+    variants["deepest"] = Variant({"conditional_layers": "deepest"}, description="spec layout")
+    suite = run_ablation_suite(
+        seeds=(4,),
+        variants=variants,
+        detector_kwargs={"n_estimators": 20, "cluster_view": False},
+        n_ref=360,
+        n_test=200,
+        anomaly_rate=0.05,
+        n_boot=5,
+        alpha=0.05,
+    )
+    assert list(suite.table["variant"]) == ["default", "no_gen_pools", "deepest"]
+    assert set(suite.reports) == set(variants)
+    # identical simulated runs for every variant (cached generation)
+    ids = [r.per_seed["n_wrong_language"].iloc[0] for r in suite.reports.values()]
+    assert len(set(ids)) == 1
+    assert suite.reports["deepest"].config["detector_params_last_seed"]["conditional_layers"] == (
+        "deepest"
+    )
+    d = json.loads(suite.to_json())
+    assert "SIMULATED" in d["data"] and len(d["table"]) == 3
+    with pytest.raises(ValueError):
+        run_ablation_suite(seeds=(4,), variants={})

@@ -23,6 +23,14 @@ Numerical contract (see ``run_inference``):
   cannot change the decoding strategy. Generated-token log-probs come from the raw
   (unwarped) scores and are extracted step by step with bounded memory
   (``_ChosenLogprobRecorder``): no ``[batch, steps, vocab]`` tensor is ever kept.
+* Generated-text activations (``capture.generated_pools``): after generation, a third
+  teacher-forced forward pass runs over the *same truncated prompt ids* as the scoring
+  and generation passes followed by the generated tokens of sample 0 (including a final
+  EOS if one was generated), with RIGHT padding, the attention mask from the real lengths,
+  and the same hooks / hidden states as the scoring pass. Each captured layer is pooled
+  over the generated positions only (``gen_mean``: mean over positions
+  ``prompt_len .. prompt_len + n_gen - 1``; ``gen_last``: position
+  ``prompt_len + n_gen - 1``). Ordinary pools and per-token storage stay prompt-only.
 * fp16 storage overflow follows ``capture.fp16_overflow`` (``error`` | ``warn``).
 * RNGs are seeded from ``config.seed`` and deterministic algorithms are enabled
   (warn-only) for the duration of the run; the previous global setting is restored.
@@ -40,7 +48,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from ..core.config import GenerationSpec, RunConfig
+from ..core.config import GENERATED_POOL_PREFIX, GenerationSpec, RunConfig
 from ..core.interfaces import RunWriter
 from ..core.layers import LayerError, hidden_index, layer_key, module_name
 from ..core.types import (
@@ -65,6 +73,8 @@ class InferenceResult:
     (``[]`` when no layers are captured).
     ``warnings``: non-fatal issues (``max_length`` clamped to the model's maximum
     positions, fp16 overflow under ``fp16_overflow="warn"``, non-finite activations).
+    ``pools``: every pool written per captured layer, in order: ``capture.pools`` then
+    ``gen_<p>`` for each of ``capture.generated_pools`` (``[]`` when no layers are captured).
     """
 
     n_inputs: int
@@ -72,6 +82,20 @@ class InferenceResult:
     hidden_sizes: dict[str, int]
     per_token_input_indices: list[int]
     warnings: list[str] = field(default_factory=list)
+    pools: list[str] = field(default_factory=list)
+
+
+def stored_pools(config: RunConfig) -> list[str]:
+    """Pool names a run writes per captured layer: ``capture.pools`` then ``gen_<p>``.
+
+    ``[]`` when no layers are captured. Generated pools are named
+    ``GENERATED_POOL_PREFIX + p`` (``gen_mean`` / ``gen_last``).
+    """
+    if not config.capture.layers:
+        return []
+    return list(config.capture.pools) + [
+        GENERATED_POOL_PREFIX + p for p in config.capture.generated_pools
+    ]
 
 
 def output_columns(config: RunConfig) -> tuple[str, ...]:
@@ -436,6 +460,65 @@ def _pool(t: torch.Tensor, mask: torch.Tensor, lengths: torch.Tensor, pool: str)
     raise ValueError(f"unknown pool {pool!r}")
 
 
+def _pool_generated(
+    t: torch.Tensor, prompt_lens: torch.Tensor, gen_lens: torch.Tensor, pool: str
+) -> torch.Tensor:
+    """Pool ``t`` [B, T, H] (fp32) over generated positions ``p .. p + g - 1`` per row.
+
+    ``prompt_lens`` / ``gen_lens`` are ``[B]``; every ``gen_lens`` entry must be >= 1.
+    ``mean`` ``where``-masks (never multiplies by) the selected positions; ``last`` picks
+    position ``p + g - 1``.
+    """
+    pos = torch.arange(t.shape[1], device=t.device).unsqueeze(0)
+    p = prompt_lens.to(t.device).unsqueeze(1)
+    g = gen_lens.to(t.device)
+    if pool == "mean":
+        sel = (pos >= p) & (pos < p + g.unsqueeze(1))
+        summed = torch.where(sel.unsqueeze(-1), t, torch.zeros((), dtype=t.dtype, device=t.device))
+        return summed.sum(dim=1) / g.to(t.dtype).unsqueeze(-1)
+    if pool == "last":
+        return t[torch.arange(t.shape[0], device=t.device), p.squeeze(1) + g - 1]
+    raise ValueError(f"unknown generated pool {pool!r}")
+
+
+def _layer_tensors(
+    out: Any,
+    captured: dict[str, torch.Tensor],
+    hs_index: dict[str, int],
+    modules: dict[str, str],
+    loaded: LoadedModel,
+    input_shape: torch.Size,
+    capture_keys: list[str],
+) -> dict[str, torch.Tensor]:
+    """``{key: [B, T, H]}`` activations of one forward pass, shape-checked."""
+    tensors: dict[str, torch.Tensor] = {}
+    if hs_index:
+        hs = out.hidden_states
+        if loaded.n_hidden_states is not None and len(hs) != loaded.n_hidden_states:
+            raise RuntimeError(
+                f"model returned {len(hs)} hidden states, expected "
+                f"{loaded.n_hidden_states} (num_hidden_layers + 1)"
+            )
+        for key, idx in hs_index.items():
+            if idx >= len(hs):
+                raise LayerError(
+                    f"layer {key} out of range: model returned {len(hs)} hidden states"
+                )
+            tensors[key] = hs[idx]
+    for key, name in modules.items():
+        if key not in captured:
+            raise RuntimeError(f"module {name!r} was not called during the forward pass")
+        tensors[key] = captured[key]
+    for key in capture_keys:
+        t = tensors[key]
+        if t.shape[:2] != input_shape:
+            raise ValueError(
+                f"activation {key} has shape {tuple(t.shape)}; expected "
+                f"[{input_shape[0]}, {input_shape[1]}, hidden]"
+            )
+    return tensors
+
+
 def _tokenize(tokenizer: Any, texts: list[str], max_length: int) -> dict[str, torch.Tensor]:
     return tokenizer(
         texts,
@@ -506,11 +589,18 @@ def run_inference(
     sorted by ``input_index``; ``input_token_ids`` are the ``n_tokens`` model input ids,
     row ``t`` of the per-token activations). Does not call ``writer.finalize``.
 
+    With ``capture.generated_pools``, also writes pools ``gen_mean`` / ``gen_last`` per
+    captured layer from a teacher-forced pass over the truncated prompt ids (identical to
+    ``input_token_ids``) plus sample 0's ``generated_token_ids`` (see module docstring).
+    Per-token activations remain prompt-only (rows ``0..n_tokens-1``); generated
+    positions are never stored per token.
+
     ``max_length`` is clamped to the model's maximum positions (warning when this
     truncates an input).
 
     ``progress(done, total)`` is called after each batch; units are inputs processed,
-    summed over passes (``total = n_inputs`` or ``2 * n_inputs`` when generating).
+    summed over passes (``total = n_inputs``, ``2 * n_inputs`` when generating, or
+    ``3 * n_inputs`` with ``capture.generated_pools``).
 
     Raises ``ConfigError`` for an invalid config, ``ValueError`` if the probe set or
     model spec do not match the config, the probe set is empty, generation could exceed
@@ -534,7 +624,8 @@ def run_inference(
 
     task = config.model.task
     generate = task == "causal_lm" and config.generation.max_new_tokens > 0
-    n_passes = 2 if generate else 1
+    teacher_forced = generate and bool(config.capture.generated_pools)
+    n_passes = 1 + int(generate) + int(teacher_forced)
     total = n * n_passes
     done = 0
 
@@ -550,6 +641,8 @@ def run_inference(
     layer_keys, hs_index, modules = _resolve_layers(config, loaded)
     capture_keys = list(layer_keys.values())
     pools = list(config.capture.pools)
+    gen_pools = list(config.capture.generated_pools) if (generate and capture_keys) else []
+    gen_pool_names = [GENERATED_POOL_PREFIX + p for p in gen_pools]
     per_token = (
         select_per_token_indices(n, config.capture.per_token_inputs, config.seed)
         if capture_keys
@@ -590,37 +683,15 @@ def run_inference(
                 out = model(input_ids=input_ids, attention_mask=attn, **forward_kwargs)
 
                 # -- activations
-                tensors: dict[str, torch.Tensor] = {}
-                if hs_index:
-                    hs = out.hidden_states
-                    if loaded.n_hidden_states is not None and len(hs) != loaded.n_hidden_states:
-                        raise RuntimeError(
-                            f"model returned {len(hs)} hidden states, expected "
-                            f"{loaded.n_hidden_states} (num_hidden_layers + 1)"
-                        )
-                    for key, idx in hs_index.items():
-                        if idx >= len(hs):
-                            raise LayerError(
-                                f"layer {key} out of range: model returned {len(hs)} hidden states"
-                            )
-                        tensors[key] = hs[idx]
-                for key, name in modules.items():
-                    if key not in captured:
-                        raise RuntimeError(
-                            f"module {name!r} was not called during the forward pass"
-                        )
-                    tensors[key] = captured[key]
+                tensors = _layer_tensors(
+                    out, captured, hs_index, modules, loaded, input_ids.shape, capture_keys
+                )
                 for key in capture_keys:
                     t = tensors[key]
-                    if t.shape[:2] != input_ids.shape:
-                        raise ValueError(
-                            f"activation {key} has shape {tuple(t.shape)}; expected "
-                            f"[{input_ids.shape[0]}, {input_ids.shape[1]}, hidden]"
-                        )
                     hidden = int(t.shape[-1])
                     if key not in hidden_sizes:
                         hidden_sizes[key] = hidden
-                        for pool in pools:
+                        for pool in pools + gen_pool_names:
                             writer.init_activations(
                                 key, pool, n, hidden, config.capture.store_dtype
                             )
@@ -674,6 +745,7 @@ def run_inference(
             processors = LogitsProcessorList([recorder, *warpers])
             eos_set = set(_eos_ids(loaded))
             ns = config.generation.num_samples
+            gen0_ids: list[list[int]] = [[] for _ in range(n)]
             with (
                 _padding_side(tokenizer, "left"),
                 _neutral_generation_defaults(model),
@@ -692,6 +764,14 @@ def run_inference(
                         logits_processor=processors,
                     )
                     prompt_len = input_ids.shape[1]
+                    if teacher_forced:
+                        for j in range(len(batch_texts)):
+                            real = input_ids[j][attn[j].bool()].tolist()
+                            if real != rows[start + j]["input_token_ids"]:
+                                raise RuntimeError(
+                                    f"input {ids[start + j]!r}: generation prompt ids differ "
+                                    "from the scoring pass"
+                                )
                     new_tokens = res.sequences[:, prompt_len:]
                     logprobs = recorder.finish(res.sequences, new_tokens.shape[1])
                     for j in range(len(batch_texts)):
@@ -702,12 +782,35 @@ def run_inference(
                             for s in range(ns)
                         ]
                         row = rows[start + j]
+                        gen0_ids[start + j] = list(samples[0][1])
                         for col_i, col in enumerate(OUTPUT_COLUMNS_GENERATION):
                             vals = [smp[col_i] for smp in samples]
                             row[col] = vals[0] if ns == 1 else vals
                     done += len(batch_texts)
                     if progress is not None:
                         progress(done, total)
+
+        # ---- pass 3: teacher-forced prompt + generation (right padding) --------
+        if teacher_forced:
+            done = _generated_activations_pass(
+                model=model,
+                loaded=loaded,
+                writer=writer,
+                checker=checker,
+                prompt_ids=[row["input_token_ids"] for row in rows],
+                gen_ids=gen0_ids,
+                gen_pools=gen_pools,
+                capture_keys=capture_keys,
+                hs_index=hs_index,
+                modules=modules,
+                hidden_sizes=hidden_sizes,
+                forward_kwargs=forward_kwargs,
+                batch_size=bs,
+                device=device,
+                progress=progress,
+                done=done,
+                total=total,
+            )
 
     frame = _build_frame(rows, output_columns(config))
     writer.write_outputs(frame)
@@ -717,7 +820,80 @@ def run_inference(
         hidden_sizes={k: hidden_sizes[k] for k in capture_keys},
         per_token_input_indices=per_token,
         warnings=warnings + checker.warnings(),
+        pools=(pools + gen_pool_names) if capture_keys else [],
     )
+
+
+def _generated_activations_pass(
+    *,
+    model: torch.nn.Module,
+    loaded: LoadedModel,
+    writer: RunWriter,
+    checker: _CastChecker,
+    prompt_ids: list[list[int]],
+    gen_ids: list[list[int]],
+    gen_pools: list[str],
+    capture_keys: list[str],
+    hs_index: dict[str, int],
+    modules: dict[str, str],
+    hidden_sizes: dict[str, int],
+    forward_kwargs: dict[str, Any],
+    batch_size: int,
+    device: torch.device,
+    progress: Callable[[int, int], None] | None,
+    done: int,
+    total: int,
+) -> int:
+    """Teacher-forced forward over ``prompt_ids[i] + gen_ids[i]``; writes ``gen_<pool>``.
+
+    ``prompt_ids`` are the truncated prompt ids exactly as the scoring and generation
+    passes saw them; ``gen_ids`` the kept generated tokens of sample 0 (up to and
+    including the first EOS). Sequences are RIGHT padded with the attention mask built
+    from the real lengths, so absolute positions match an unbatched forward pass. Uses
+    the same hooks and ``forward_kwargs`` as the scoring pass; pools in fp32 over the
+    generated positions only. Returns the updated progress counter.
+    """
+    n = len(prompt_ids)
+    pad_id = loaded.tokenizer.pad_token_id
+    pad_id = 0 if pad_id is None else int(pad_id)
+    with _module_hooks(model, modules) as captured, torch.inference_mode():
+        for start in range(0, n, batch_size):
+            stop = min(start + batch_size, n)
+            seqs = []
+            for i in range(start, stop):
+                if not gen_ids[i]:
+                    raise RuntimeError(f"input index {i}: no generated tokens to teacher-force")
+                seqs.append(list(prompt_ids[i]) + list(gen_ids[i]))
+            width = max(len(x) for x in seqs)
+            input_ids = torch.full((len(seqs), width), pad_id, dtype=torch.long)
+            attn = torch.zeros((len(seqs), width), dtype=torch.long)
+            for j, seq in enumerate(seqs):
+                input_ids[j, : len(seq)] = torch.tensor(seq, dtype=torch.long)
+                attn[j, : len(seq)] = 1
+            input_ids, attn = input_ids.to(device), attn.to(device)
+            p_lens = torch.tensor([len(prompt_ids[i]) for i in range(start, stop)])
+            g_lens = torch.tensor([len(gen_ids[i]) for i in range(start, stop)])
+            captured.clear()
+            out = model(input_ids=input_ids, attention_mask=attn, **forward_kwargs)
+            tensors = _layer_tensors(
+                out, captured, hs_index, modules, loaded, input_ids.shape, capture_keys
+            )
+            for key in capture_keys:
+                t = tensors[key]
+                if int(t.shape[-1]) != hidden_sizes[key]:
+                    raise RuntimeError(
+                        f"hidden size of {key} differs between the scoring and "
+                        "teacher-forced passes"
+                    )
+                tf = t.float()
+                for pool in gen_pools:
+                    name = GENERATED_POOL_PREFIX + pool
+                    pooled = _pool_generated(tf, p_lens, g_lens, pool)
+                    writer.write_activations(key, name, start, checker.cast(key, name, pooled))
+            done += stop - start
+            if progress is not None:
+                progress(done, total)
+    return done
 
 
 def _causal_lm_scores(

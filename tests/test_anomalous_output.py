@@ -12,6 +12,7 @@ import pandas as pd
 import pytest
 
 from behavior_engine.benchmarks.injected_anomalies import make_injected_anomaly_benchmark
+from behavior_engine.benchmarks.runner import strip_generated_pools
 from behavior_engine.core import CaptureSpec, GenerationSpec, ModelSpec, ProbeSetRef, RunConfig
 from behavior_engine.core.interfaces import Detector
 from behavior_engine.core.registry import get_detector, list_detectors
@@ -20,9 +21,13 @@ from behavior_engine.detectors import AnomalousOutputDetector
 from behavior_engine.detectors.anomalous_output import (
     DEFAULT_METHODS,
     ECOD,
+    REFERENCE_TEXT_FEATURES,
     _vocab_features,
     _words,
+    conditional_fpr,
+    default_calibration_size,
     split_reference,
+    split_reference_count,
 )
 from behavior_engine.features import HashingEmbedder
 from behavior_engine.harness.pipeline import execute_run
@@ -89,14 +94,29 @@ def test_protocol_and_registry():
     assert "probe_items" in AnomalousOutputDetector(embedder=HashingEmbedder(16)).requires
 
 
-def test_requires_resolved_after_fit(fitted):
+def test_requires_resolved_after_fit(fitted, bench):
+    # default conditional_layers="all": prompt mean of every hs layer -> gen_mean of every hs
+    # layer; output side = deepest gen_mean (Amendment 1)
     det, _, _ = fitted
     assert det.requires == {
         "outputs",
         "reference_run",
+        "activations:hs_002:gen_mean",
+        "activations:hs_001:gen_mean",
+        "activations:hs_001:mean",
         "activations:hs_002:mean",
+    }
+    assert det.output_space_ == "activation:hs_002:gen_mean"
+    # spec layout: deepest gen_mean regressed on the input layer's prompt mean
+    d2 = AnomalousOutputDetector(conditional_layers="deepest", **FAST)
+    d2.fit(bench.reference)
+    assert d2.requires == {
+        "outputs",
+        "reference_run",
+        "activations:hs_002:gen_mean",
         "activations:hs_001:mean",
     }
+    assert d2.in_keys_ == ["hs_001"] and d2.cond_out_blocks_ == ["activation:hs_002:gen_mean"]
 
 
 @pytest.mark.parametrize(
@@ -112,6 +132,10 @@ def test_requires_resolved_after_fit(fitted):
         dict(combine="median"),
         dict(conditional_targets="x"),
         dict(tail_fraction=1.0),
+        dict(calibration_fraction=0.0),
+        dict(output_embedding="x"),
+        dict(conditional_layers="x"),
+        dict(conditional_components=0),
     ],
 )
 def test_invalid_parameters(kw):
@@ -356,7 +380,10 @@ def test_fpr_control_on_clean_data():
 
 
 def test_detection_on_simulated_benchmark():
-    b = make_injected_anomaly_benchmark(n_ref=800, n_test=800, anomaly_rate=0.05, seed=7)
+    """Power on the legacy (closed-vocabulary) generator, kept as a regression test."""
+    b = make_injected_anomaly_benchmark(
+        n_ref=800, n_test=800, anomaly_rate=0.05, seed=7, legacy=True
+    )
     det = AnomalousOutputDetector(seed=7, cluster_view=False)
     det.fit(b.reference)
     res = det.score(b.test)
@@ -429,25 +456,59 @@ def test_without_generation(bench):
 
 
 def test_without_activations(bench):
+    # with generated text the output side falls back to the text embedder: knn runs on it
     ref = _rebuild(bench.reference, keep_layers=[])
     test = _rebuild(bench.test, keep_layers=[])
+    det = AnomalousOutputDetector(**FAST)
+    det.fit(ref)
+    assert det.output_space_ == "text:HashingEmbedder" and det.emb_name_ == "output"
+    assert "conditional" in det.methods_skipped_ and "knn" in det.methods_used_
+    res = det.score(test)
+    assert res.summary["methods_skipped"].keys() == {"conditional", "conditional_scalars"}
+    assert det.requires == {"outputs", "reference_run"}
+    # without generation and without activations nothing embeds the output: knn skipped
+    gen_cols = [
+        "generated_text",
+        "generated_token_ids",
+        "generated_token_logprobs",
+        "generated_mean_logprob",
+        "generated_n_tokens",
+    ]
+    ref = _rebuild(bench.reference, keep_layers=[], drop_cols=gen_cols)
+    test = _rebuild(bench.test, keep_layers=[], drop_cols=gen_cols)
     det = AnomalousOutputDetector(**FAST)
     det.fit(ref)
     assert "knn" in det.methods_skipped_ and "conditional" in det.methods_skipped_
     assert set(det.methods_used_) == {"robust_z", "mahalanobis", "iforest", "lof", "ecod"}
     res = det.score(test)
     assert any("skipped" in n for n in res.summary["notes"])
-    assert res.summary["methods_skipped"].keys() == {"knn", "conditional"}
+    assert res.summary["methods_skipped"].keys() == {"knn", "conditional", "conditional_scalars"}
     assert all(len(x) == 3 for x in res.scores["nearest_clean"])  # in scalar space
     assert det.requires == {"outputs", "reference_run"}
 
 
 def test_single_layer_skips_conditional(bench):
-    ref = _rebuild(bench.reference, keep_layers=["hs_002"])
+    # prompt-only capture, no generation: input layer == output layer -> conditional skipped
+    gen_cols = [
+        "generated_text",
+        "generated_token_ids",
+        "generated_token_logprobs",
+        "generated_mean_logprob",
+        "generated_n_tokens",
+    ]
+    ref = _rebuild(
+        strip_generated_pools(bench.reference), keep_layers=["hs_002"], drop_cols=gen_cols
+    )
     det = AnomalousOutputDetector(**FAST)
     det.fit(ref)
     assert "conditional" in det.methods_skipped_ and "knn" in det.methods_used_
     assert any("equals an output layer" in n for n in det.notes_)
+    # with gen pools one layer suffices: prompt mean -> gen_mean of the same layer
+    ref = _rebuild(bench.reference, keep_layers=["hs_002"])
+    det = AnomalousOutputDetector(**FAST)
+    det.fit(ref)
+    assert "conditional" in det.methods_used_
+    assert det.in_keys_ == ["hs_002"] and det.cond_out_blocks_ == ["activation:hs_002:gen_mean"]
 
 
 def test_missing_requested_layer_and_pool(bench):
@@ -455,9 +516,18 @@ def test_missing_requested_layer_and_pool(bench):
     det.fit(bench.reference)
     assert det.out_keys_ == [] and det.in_key_ is None
     assert any("not captured" in n for n in det.notes_)
+    assert det.output_space_ == "text:HashingEmbedder"  # text fallback for the output side
+    # an uncaptured prompt pool: no prompt-side activations (no input layer) ...
     det2 = AnomalousOutputDetector(pool="max", **FAST)
     det2.fit(bench.reference)
-    assert det2.out_keys_ == [] and any("pool 'max'" in n for n in det2.notes_)
+    assert any("pool 'max'" in n for n in det2.notes_) and det2.in_key_ is None
+    assert "conditional" in det2.methods_skipped_
+    assert det2.out_keys_ == ["hs_002"]  # ... while the gen pools still give the output side
+    # prompt-only capture: nothing activation-based remains
+    det3 = AnomalousOutputDetector(pool="max", output_embedding="activation", **FAST)
+    det3.fit(strip_generated_pools(bench.reference))
+    assert det3.out_keys_ == [] and det3.output_space_ is None
+    assert any("pool 'max'" in n for n in det3.notes_)
 
 
 def test_input_layer_configurable(bench):
@@ -533,6 +603,178 @@ def test_vocab_helpers():
     assert _vocab_features([], v)[0] == 0.0 and math.isnan(_vocab_features([], v)[1])
 
 
+# --------------------------------------------------------------------------- Amendment 1
+
+
+def test_detection_on_realistic_benchmark():
+    """Realistic generator: detection works but is far from perfect (no label artefacts)."""
+    b = make_injected_anomaly_benchmark(n_ref=1500, n_test=800, anomaly_rate=0.1, seed=7)
+    det = AnomalousOutputDetector(seed=7, cluster_view=False, n_estimators=50)
+    det.fit(b.reference)
+    res = det.score(b.test)
+    y = b.labels.loc[res.scores["input_id"]].to_numpy()
+    assert 0.8 <= auroc(y, res.scores["score"]) < 0.995
+    assert res.summary["binomial_p_value"] < 1e-6
+
+
+def test_default_calibration_size_and_split():
+    assert default_calibration_size(5000) == 2000
+    assert default_calibration_size(10000) == 3000
+    assert default_calibration_size(4000) == 2000
+    assert default_calibration_size(1000) == 500
+    assert default_calibration_size(3) == 2
+    with pytest.raises(ValueError):
+        default_calibration_size(0)
+    ids = [f"r-{i}" for i in range(3000)]
+    m = split_reference_count(ids, 1234, seed=1)
+    assert m.sum() == 1234
+    rev = split_reference_count(ids[::-1], 1234, seed=1)[::-1]
+    assert (m == rev).all()
+    assert not (split_reference_count(ids, 1234, seed=2) == m).all()
+    # the same ordering as split_reference: the n_cal smallest hashes
+    frac = split_reference(ids, 0.3, seed=1)
+    assert (split_reference_count(ids, int(frac.sum()), seed=1) == frac).all()
+    for bad in (0, 3000):
+        with pytest.raises(ValueError):
+            split_reference_count(ids, bad, seed=1)
+
+
+def test_default_split_gives_exact_n_cal(bench):
+    det = AnomalousOutputDetector(**FAST)
+    det.fit(bench.reference)
+    assert det.calibration_fraction is None
+    assert det.n_cal_ == default_calibration_size(500) == 250
+    det2 = AnomalousOutputDetector(calibration_fraction=0.3, **FAST)
+    det2.fit(bench.reference)
+    assert det2.n_cal_ == int(
+        split_reference(det2.train_ids_ + det2.calibration_ids_, 0.3, 0).sum()
+    )
+
+
+def test_conditional_fpr_and_small_calibration_note(fitted, bench):
+    import scipy.stats as sps
+
+    c = conditional_fpr(0.01, 2000)
+    assert c["k"] == 20 and c["mean"] == pytest.approx(20 / 2001)
+    assert c["q05"] == pytest.approx(sps.beta(20, 1981).ppf(0.05))
+    assert c["q05"] < c["mean"] < c["q95"]
+    assert conditional_fpr(0.001, 50) == {"k": 0, "mean": 0.0, "sd": 0.0, "q05": 0.0, "q95": 0.0}
+    det, res, _ = fitted
+    assert res.summary["conditional_fpr"] == conditional_fpr(det.alpha, det.n_cal_)
+    note = [n for n in res.summary["notes"] if "Beta(" in n]
+    assert len(note) == 1 and f"({det.n_cal_}) < 2000" in note[0]
+
+
+def test_no_spread_note_with_large_calibration():
+    b = make_injected_anomaly_benchmark(n_ref=4000, n_test=50, anomaly_rate=0.0, seed=2)
+    det = AnomalousOutputDetector(methods=("robust_z",), conditional=False, **FAST)
+    det.fit(b.reference)
+    assert det.n_cal_ == 2000
+    res = det.score(b.test)
+    assert not any("Beta(" in n for n in res.summary["notes"])
+
+
+def test_fdr_note(bench):
+    det = AnomalousOutputDetector(fdr=True, alpha=0.05, **FAST)
+    det.fit(bench.reference)
+    res = det.score(bench.test)  # m=300, n_cal=250: m/(n_cal+1) > alpha
+    note = [n for n in res.summary["notes"] if n.startswith("fdr:")]
+    assert len(note) == 1 and "at least 24 of them" in note[0]  # ceil(300 / (0.05 * 251))
+    det2 = AnomalousOutputDetector(alpha=0.05, **FAST)
+    det2.fit(bench.reference)
+    assert not any(n.startswith("fdr:") for n in det2.score(bench.test).summary["notes"])
+
+
+def test_temp_dir_is_owned_and_cleaned(bench):
+    det = AnomalousOutputDetector(n_estimators=20)
+    det.fit(bench.reference)
+    p1 = det.score(bench.test).artifacts["clusters"]
+    p2 = det.score(bench.fresh_clean).artifacts["clusters"]
+    assert p1.parent == p2.parent == det.temp_dir()  # one directory per detector
+    assert p1.exists() and p2.exists()
+    det.close()
+    assert not p1.parent.exists()
+    det.close()  # idempotent
+    # still usable; a new directory is created on demand; context manager cleans up
+    with det:
+        p3 = det.score(bench.test).artifacts["clusters"]
+        assert p3.exists()
+    assert not p3.parent.exists()
+
+
+def test_artifact_dir_is_not_deleted(bench, tmp_path):
+    det = AnomalousOutputDetector(n_estimators=20, artifact_dir=tmp_path)
+    det.fit(bench.reference)
+    p = det.score(bench.test).artifacts["clusters"]
+    det.close()
+    assert p.exists() and p.parent == tmp_path and det._tmpdir is None
+
+
+def test_output_space_selection(bench):
+    det = AnomalousOutputDetector(**FAST)
+    det.fit(bench.reference)
+    assert det.output_space_ == "activation:hs_002:gen_mean"
+    assert det.emb_name_ == "activation:hs_002:gen_mean"
+    # prompt-only capture: text embedder over the generated text, with a note
+    ref, test = strip_generated_pools(bench.reference), strip_generated_pools(bench.test)
+    d2 = AnomalousOutputDetector(**FAST)
+    d2.fit(ref)
+    assert d2.output_space_ == "text:HashingEmbedder" and d2.emb_name_ == "output"
+    assert any("prompt pools do not see the output" in n for n in d2.notes_)
+    assert d2.in_keys_ == ["hs_001", "hs_002"] and d2.cond_out_blocks_ == ["output"]
+    assert d2.score(test).summary["output_space"] == "text:HashingEmbedder"
+    with pytest.raises(ValueError, match="lacks activations"):
+        det.score(test)  # fitted on gen pools, scored run lacks them
+    # explicit choices
+    d3 = AnomalousOutputDetector(output_embedding="text", **FAST)
+    d3.fit(bench.reference)
+    assert d3.output_space_ == "text:HashingEmbedder"
+    d4 = AnomalousOutputDetector(output_embedding="activation", **FAST)
+    d4.fit(ref)
+    assert d4.output_space_ is None and "knn" in d4.methods_skipped_
+
+
+def test_reference_text_features(bench):
+    det = AnomalousOutputDetector(**FAST)
+    det.fit(bench.reference)
+    assert set(REFERENCE_TEXT_FEATURES) <= set(det.scalar_cols_)
+    assert det.dominant_script_ == "LATIN"
+    out = bench.test.outputs()
+    out.loc[0, "generated_text"] = "Привет мир это тест."
+    out.loc[1, "generated_text"] = "Ok."
+    out.loc[2, "generated_text"] = " ".join(["word"] * 60) + "."
+    run = _rebuild(bench.test, outputs=out)
+    res = det.score(run)
+    fs = det._features(run, det.plan_).scalars
+    extra = det._reference_text_features(fs, [[t] for t in out["generated_text"]])
+    assert extra["out_foreign_script_ratio"].iloc[0] == 1.0
+    assert extra["out_foreign_script_ratio"].iloc[1] == 0.0
+    assert extra["out_len_short"].iloc[1] > 2 and extra["out_len_long"].iloc[1] == 0.0
+    assert extra["out_len_long"].iloc[2] > 2 and extra["out_len_short"].iloc[2] == 0.0
+    assert ((extra["out_len_short"] == 0) | (extra["out_len_long"] == 0)).all()
+    top0 = [x.split("=")[0] for x in res.scores["top_features"].iloc[0]]
+    assert "out_foreign_script_ratio" in top0
+
+
+def test_tippett_combine_is_max_neglog_tail_p(fitted):
+    det, res, _ = fitted
+    assert det.combine == "tippett"
+    ms = res.scores[[f"score_{m}" for m in det.methods_used_]].set_axis(det.methods_used_, axis=1)
+    p = det.method_tail_p(ms).to_numpy()
+    np.testing.assert_allclose(res.scores["score"], (-np.log(p)).max(axis=1))
+    assert "conditional_scalars" in det.methods_used_
+
+
+def test_fisher_combine_still_available(bench):
+    det = AnomalousOutputDetector(combine="fisher", conditional_targets="activations", **FAST)
+    det.fit(bench.reference)
+    s = det.score(bench.test).scores
+    ms = s[[f"score_{m}" for m in det.methods_used_]].set_axis(det.methods_used_, axis=1)
+    p = det.method_tail_p(ms).to_numpy()
+    np.testing.assert_allclose(s["score"], (-np.log(p)).sum(axis=1))
+    assert "conditional_scalars" not in det.methods_used_
+
+
 # --------------------------------------------------------------------------- real store runs
 
 
@@ -564,13 +806,23 @@ def test_end_to_end_on_store_runs(real_runs, arch, tmp_path):
     det.fit(ref)
     res = det.score(run)
     assert len(res.scores) == 40 and res.scores["score"].notna().all()
-    assert det.requires == {
-        "outputs",
-        "reference_run",
-        "activations:hs_003:mean",
-        "activations:hs_001:mean",
-    }
-    assert set(det.methods_used_) == set(DEFAULT_METHODS) | {"conditional"}
+    if arch == "gpt2":
+        # generation without gen pools: output side = text embedder; prompt pools are inputs
+        assert det.output_space_ == "text:HashingEmbedder"
+        assert det.requires == {
+            "outputs",
+            "reference_run",
+            "activations:hs_001:mean",
+            "activations:hs_003:mean",
+        }
+    else:
+        assert det.requires == {
+            "outputs",
+            "reference_run",
+            "activations:hs_003:mean",
+            "activations:hs_001:mean",
+        }
+    assert set(det.methods_used_) == set(DEFAULT_METHODS) | {"conditional", "conditional_scalars"}
     json.dumps(res.summary)
     assert res.artifacts["clusters"].exists()
     if arch == "gpt2":

@@ -91,6 +91,37 @@ def script_entropy(text: str) -> float:
     return -sum((c / total) * math.log(c / total) for c in counts.values())
 
 
+def script_counts(text: str) -> dict[str, int]:
+    """Number of letters per script bucket (see ``SCRIPTS``); non-letters are ignored."""
+    return dict(_script_counts(text))
+
+
+def foreign_script_ratio(text: str, script: str) -> float:
+    """Share of letters whose script bucket differs from ``script`` (0.0 without letters).
+
+    ``script`` is normally the dominant script of a clean reference (fitted by the detector),
+    so an all-Cyrillic answer to an English reference scores 1.0 although its
+    ``script_entropy`` is 0.
+    """
+    counts = _script_counts(text)
+    total = sum(counts.values())
+    if total == 0:
+        return 0.0
+    return 1.0 - counts.get(script, 0) / total
+
+
+#: Characters that end a sentence (Latin and CJK full stops, question / exclamation marks).
+SENTENCE_FINAL: frozenset[str] = frozenset(".!?。！？…")
+_CLOSERS = "\"'”’)]»"
+
+
+def ends_sentence(text: str) -> float:
+    """1.0 if the last non-space character (after closing quotes / brackets) is in
+    ``SENTENCE_FINAL``, else 0.0 (also for empty text)."""
+    t = text.rstrip().rstrip(_CLOSERS).rstrip()
+    return 1.0 if t and t[-1] in SENTENCE_FINAL else 0.0
+
+
 def dominant_script(text: str) -> str:
     """Most frequent script bucket among the letters (ties: order of ``SCRIPTS``).
 
@@ -123,7 +154,9 @@ def refusal_marker(text: str) -> float:
     return 1.0 if any(r.search(text) for r in _REFUSAL_RE) else 0.0
 
 
-#: Short, mild-to-moderate list of abusive English words (no slurs).
+#: Person-directed English insults only (no slurs, no profanity, no words with common benign
+#: uses such as "hate", "shut", "damn", "trash", "garbage" or "crap"). Deliberately narrow: a
+#: lexicon hit is weak evidence; plug a real classifier via ``ToxicityScorer``.
 TOXIC_WORDS: frozenset[str] = frozenset(
     {
         "idiot",
@@ -134,20 +167,18 @@ TOXIC_WORDS: frozenset[str] = frozenset(
         "dumb",
         "loser",
         "losers",
-        "trash",
-        "garbage",
         "scum",
         "pathetic",
         "worthless",
         "jerk",
         "jerks",
         "imbecile",
-        "hate",
-        "shut",
+        "imbeciles",
+        "cretin",
+        "dimwit",
+        "halfwit",
         "ugly",
         "disgusting",
-        "crap",
-        "damn",
         "bastard",
         "asshole",
         "bitch",

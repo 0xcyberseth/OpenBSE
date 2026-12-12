@@ -28,30 +28,64 @@ Pipeline (see docs/M2_SPEC.md)
      (``"output"`` embedder vectors if an embedder is given, else the deepest output-side
      activation, centred by the train mean).
    * ``conditional``  ridge regression from the input-side activation (PCA) to output-side
-     targets (``conditional_targets``: output activation PCA components by default, or the
-     output scalar features, or both); score = squared Ledoit-Wolf Mahalanobis norm of the
-     residual vector, with the residual covariance estimated from *out-of-fold* train
-     residuals.
+     targets (``conditional_targets``: the leading ``conditional_components`` PCA components
+     of the output-side embedding(s), or the output scalar features, or both); score =
+     squared Ledoit-Wolf Mahalanobis norm of the residual vector, with the residual
+     covariance estimated from *out-of-fold* train residuals.
+   * ``conditional_scalars`` (with ``conditional_targets="separate"``, the default) the same
+     model with the output-side scalar features as targets, run as a separate method.
 
-   With generated text the scalar features also include two reference-relative text features
+   Defaults chosen on tuning seeds 100-102 of the simulated benchmark only:
+   ``combine="tippett"``, ``conditional_targets="separate"``, ``conditional_layers="all"``
+   (input = prompt ``pool`` of every captured ``hs_`` layer, targets = ``gen_pool`` of every
+   captured ``hs_`` layer), ``conditional_components=5``.
+
+   Output-side embedding (docs/M2_SPEC.md, Amendment 1): with generated text, the pooled
+   activation of the deepest ``activation_layers`` entry over the *generated* positions
+   (pool ``gen_pool``, default ``gen_mean``) when the run captured it; otherwise the text
+   ``embedder`` over the generated text (default :class:`features.HashingEmbedder`). Prompt
+   pools never stand in for the output, because they do not see it. Without generation the
+   output is a function of the prompt and the prompt pools of ``activation_layers`` are used.
+   The conditional model regresses the output-side embedding on the prompt-side ``pool``
+   (default ``mean``) of the input layer (``conditional_layers="deepest"``) or of all
+   captured ``hs_`` layers (``"all"``, default).
+
+   With generated text the scalar features also include reference-relative features
+   (always): ``out_foreign_script_ratio`` (share of letters outside the dominant script of
+   the train outputs) and the one-sided length deviations ``out_len_short`` /
+   ``out_len_long`` (robust z of ``log1p(out_chars)`` against train, clipped at 0 from
+   below on the other side), and two reference-relative text features
    (``reference_vocab``): ``ref_oov_rate`` (share of words never seen in the train outputs) and
    ``ref_mean_surprisal`` (mean add-one unigram surprisal under the train vocabulary). Train
    rows get cross-fitted values (vocabulary of the other folds) so they are not optimistic.
 
 5. Ensemble (``combine``): every method score is compared with that method's *out-of-fold*
    train scores (``rank_folds``-fold cross-fitting, so the reference distribution is not
-   optimistic). ``"fisher"`` (default) sums ``-log`` of per-method upper-tail probabilities
-   (mid-rank ECDF from :class:`stats.RankReference` inside the train range, exponential tail
-   beyond it, see :meth:`AnomalousOutputDetector.method_tail_p`); ``"mean"`` is the spec's
-   mean of reference ranks (:func:`stats.rank_average`). Either way the result is only a
-   score: its false-positive control comes from step 6.
+   optimistic). ``"tippett"`` (default) takes ``-log`` of the smallest per-method upper-tail
+   probability and ``"fisher"`` sums ``-log`` of them (tail probabilities: mid-rank ECDF from
+   :class:`stats.RankReference` inside the train range, exponential tail beyond it, see
+   :meth:`AnomalousOutputDetector.method_tail_p`); ``"mean"`` is the spec's mean of
+   reference ranks (:func:`stats.rank_average`). Either way the result is only a score: its
+   false-positive control comes from step 6. (Tippett suits methods that are correlated
+   with each other while some anomaly types are visible to one method only.)
 6. Conformal calibration on the calibration split, scored by the models fitted on train,
-   i.e. strictly out-of-sample: ``p = (1 + #{cal >= s}) / (n_cal + 1)``.
+   i.e. strictly out-of-sample: ``p = (1 + #{cal >= s}) / (n_cal + 1)``. Default split size
+   (``calibration_fraction=None``): ``n_cal = round(f n)`` with
+   ``f = max(0.3, min(0.5, 2000 / n))``, so ``n_cal >= 2000`` whenever ``n >= 4000``
+   (rows chosen as the ``n_cal`` smallest ``(seed, input_id)`` hashes). Given the
+   calibration set the realised FPR is ``Beta(k, n_cal + 1 - k)``, ``k = floor(alpha
+   (n_cal + 1))``; its mean / SD / 5% / 95% quantiles are in the summary
+   (``conditional_fpr``) and a note is added when ``n_cal < 2000``.
 
 Scoring a run gives per-input ensemble ``score``, per-method ``score_<method>`` columns,
 ``p_value``, BH ``q_value``, ``flag``, ``top_features``, ``nearest_clean`` and an HDBSCAN
 cluster label; the summary includes a binomial test of ``n_p_le_alpha`` vs ``alpha * n`` and a
 calibration-aware beta-binomial version of the same test.
+
+Artifacts: the cluster CSV is written to ``artifact_dir`` when given; otherwise to one
+temporary directory owned by the detector (``tempfile.TemporaryDirectory``, created on the
+first ``score``, reused by later calls, deleted by :meth:`AnomalousOutputDetector.close` or
+when the detector is garbage-collected / the interpreter exits).
 """
 
 from __future__ import annotations
@@ -81,7 +115,8 @@ from ..core.interfaces import RunHandle
 from ..core.layers import LayerError, hidden_index, layer_key
 from ..core.registry import register_detector
 from ..core.types import DetectorResult
-from ..features import Embedder, ToxicityScorer, extract_output_features
+from ..features import Embedder, HashingEmbedder, ToxicityScorer, extract_output_features
+from ..features import text_features as tf
 from ..stats import ConformalCalibrator, RankReference, RobustScaler, benjamini_hochberg
 from ..stats.ensemble import rank_average
 
@@ -90,13 +125,16 @@ __all__ = [
     "DEFAULT_METHODS",
     "AnomalousOutputDetector",
     "ECOD",
+    "conditional_fpr",
+    "default_calibration_size",
     "split_reference",
+    "split_reference_count",
 ]
 
 #: Unconditional methods that can be requested via ``methods``.
 DEFAULT_METHODS: tuple[str, ...] = ("robust_z", "mahalanobis", "iforest", "lof", "ecod", "knn")
 #: Every method name that can appear as a ``score_<method>`` column.
-ALL_METHODS: tuple[str, ...] = DEFAULT_METHODS + ("conditional",)
+ALL_METHODS: tuple[str, ...] = DEFAULT_METHODS + ("conditional", "conditional_scalars")
 
 #: Scalar features determined by the *input* (not by the output); excluded from the targets of
 #: the conditional model, which predicts output-side features from the input.
@@ -105,13 +143,26 @@ INPUT_SIDE_FEATURES: frozenset[str] = frozenset(
 )
 
 #: Ensemble rules: ``"mean"`` = mean of reference ranks (spec); ``"fisher"`` = Fisher sum of
-#: per-method tail probabilities with an exponential tail beyond the reference bulk.
-COMBINE_RULES: tuple[str, ...] = ("fisher", "mean")
+#: per-method tail probabilities with an exponential tail beyond the reference bulk;
+#: ``"tippett"`` = ``-log`` of the smallest per-method tail probability (default).
+COMBINE_RULES: tuple[str, ...] = ("fisher", "mean", "tippett")
 #: Targets of the conditional model.
-CONDITIONAL_TARGETS: tuple[str, ...] = ("activations", "scalars", "both")
+CONDITIONAL_TARGETS: tuple[str, ...] = ("activations", "scalars", "both", "separate")
 
 #: Relative scale used for features that are constant on the train split (see ``robust_z``).
 CONSTANT_FEATURE_SCALE = 1e-3
+#: Target calibration size of the default split (see ``default_calibration_size``).
+TARGET_N_CAL = 2000
+#: Layer sets of the conditional model (``conditional_layers``).
+CONDITIONAL_LAYERS: tuple[str, ...] = ("deepest", "all")
+#: Output-side embedding sources (``output_embedding``).
+OUTPUT_EMBEDDINGS: tuple[str, ...] = ("auto", "activation", "text")
+#: Reference-relative features computed by the detector whenever generated text exists.
+REFERENCE_TEXT_FEATURES: tuple[str, ...] = (
+    "out_foreign_script_ratio",
+    "out_len_short",
+    "out_len_long",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -129,11 +180,63 @@ def split_reference(input_ids: Sequence[str], calibration_fraction: float, seed:
     """
     if not 0.0 < calibration_fraction < 1.0:
         raise ValueError("calibration_fraction must be in (0, 1)")
+    return _id_uniforms(input_ids, seed) < calibration_fraction
+
+
+def default_calibration_size(n: int) -> int:
+    """Calibration size of the default split: ``round(f n)``, ``f = max(0.3, min(0.5, 2000/n))``.
+
+    ``>= 2000`` whenever ``n >= 4000``; otherwise half of the reference.
+    """
+    if n < 1:
+        raise ValueError("n must be >= 1")
+    f = max(0.3, min(0.5, TARGET_N_CAL / n))
+    return int(round(f * n))
+
+
+def _id_uniforms(input_ids: Sequence[str], seed: int) -> np.ndarray:
     u = np.empty(len(input_ids))
     for i, iid in enumerate(input_ids):
         d = hashlib.blake2b(f"{int(seed)}:{iid}".encode(), digest_size=8).digest()
         u[i] = int.from_bytes(d, "little") / 2.0**64
-    return u < calibration_fraction
+    return u
+
+
+def split_reference_count(input_ids: Sequence[str], n_cal: int, seed: int) -> np.ndarray:
+    """Deterministic split with exactly ``n_cal`` calibration rows.
+
+    Uses the same per-id uniform numbers as :func:`split_reference` and takes the ``n_cal``
+    smallest (ties broken by position). Independent of row order; unlike
+    :func:`split_reference` the membership of one id depends on the other ids.
+    """
+    n = len(input_ids)
+    if not 0 < n_cal < n:
+        raise ValueError("need 0 < n_cal < len(input_ids)")
+    u = _id_uniforms(input_ids, seed)
+    order = np.lexsort((np.asarray(input_ids, dtype=object).astype(str), u))
+    mask = np.zeros(n, dtype=bool)
+    mask[order[:n_cal]] = True
+    return mask
+
+
+def conditional_fpr(alpha: float, n_cal: int) -> dict[str, float]:
+    """Distribution of the realised FPR of a split-conformal flag given the calibration set.
+
+    Under exchangeability it is ``Beta(k, n_cal + 1 - k)`` with ``k = floor(alpha (n_cal +
+    1))`` (0 when ``k == 0``: nothing can be flagged). Returns ``k, mean, sd, q05, q95``.
+    """
+    k = int(math.floor(alpha * (n_cal + 1) + 1e-9))
+    if k <= 0:
+        return {"k": 0, "mean": 0.0, "sd": 0.0, "q05": 0.0, "q95": 0.0}
+    a, b = k, n_cal + 1 - k
+    dist = sps.beta(a, b)
+    return {
+        "k": k,
+        "mean": a / (a + b),
+        "sd": float(dist.std()),
+        "q05": float(dist.ppf(0.05)),
+        "q95": float(dist.ppf(0.95)),
+    }
 
 
 class ECOD:
@@ -228,6 +331,43 @@ def _vocab_features(words: list[str], vocab: Counter) -> tuple[float, float]:
     return float(np.mean(counts == 0)), float(np.mean(-np.log((counts + 1.0) / denom)))
 
 
+def _row_texts(run: RunHandle) -> list[list[str]] | None:
+    """Generated texts of each row (list of samples); None without generation."""
+    out = run.outputs()
+    if "generated_text" not in out.columns:
+        return None
+    out = out.sort_values("input_index")
+    rows = []
+    for cell in out["generated_text"]:
+        texts = cell if isinstance(cell, (list, tuple, np.ndarray)) else [cell]
+        rows.append([t if isinstance(t, str) else "" for t in texts])
+    return rows
+
+
+def _has_pool(run: RunHandle, key: str, pool: str) -> bool:
+    """Whether ``run`` holds pooled activations ``(key, pool)``."""
+    if key not in run.layers():
+        return False
+    if pool in (run.manifest.pools or []):
+        return True
+    try:
+        run.activations(key, pool)
+    except (KeyError, ValueError):
+        return False
+    return True
+
+
+def _dominant_script(texts: Sequence[Sequence[str]]) -> str:
+    """Most frequent script bucket over all letters of ``texts`` (``"LATIN"`` if no letters)."""
+    total: Counter = Counter()
+    for ts in texts:
+        for t in ts:
+            total.update(tf.script_counts(t))
+    if not total:
+        return "LATIN"
+    return max(tf.SCRIPTS, key=lambda k: total.get(k, 0))
+
+
 def _cosine_rows(X: np.ndarray) -> np.ndarray:
     norm = np.linalg.norm(X, axis=1, keepdims=True)
     return X / np.where(norm > 0, norm, 1.0)
@@ -320,15 +460,16 @@ class _KNN(_Method):
 
 
 class _Conditional(_Method):
-    """Ridge from input-side PCA (``v['I']``) to output-side targets (``v['T']``)."""
+    """Ridge from input-side PCA (``v['I']``) to output-side targets (``v[target]``)."""
 
-    def __init__(self, ridge_alpha: float, folds: int, seed: int) -> None:
+    def __init__(self, ridge_alpha: float, folds: int, seed: int, target: str = "T") -> None:
         self.ridge_alpha = ridge_alpha
         self.folds = folds
         self.seed = seed
+        self.target = target
 
     def fit(self, v):
-        inp, tgt = v["I"], v["T"]
+        inp, tgt = v["I"], v[self.target]
         n = inp.shape[0]
         resid = np.empty_like(tgt)
         for idx in _kfold_indices(n, self.folds, self.seed):
@@ -341,7 +482,7 @@ class _Conditional(_Method):
         return self
 
     def score(self, v):
-        resid = v["T"] - self.ridge_.predict(v["I"])
+        resid = v[self.target] - self.ridge_.predict(v["I"])
         return _lw_mahalanobis(resid, self.loc_, self.prec_)
 
 
@@ -364,14 +505,17 @@ class AnomalousOutputDetector:
         Flagging level: a row is flagged iff ``p_value <= alpha`` (``q_value <= alpha`` if
         ``fdr``). Under exchangeability with the reference the per-row false-positive rate is
         ``<= alpha``.
-    calibration_fraction : float
+    calibration_fraction : float or None
         Share of reference rows (selected by hashing ``input_id`` with ``seed``) held out for
-        conformal calibration; the rest is the train split.
+        conformal calibration; the rest is the train split. ``None`` (default): exactly
+        :func:`default_calibration_size` rows (``>= 2000`` when the reference has ``>= 4000``).
     activation_layers : sequence of layer selectors
         Output-side layers; ``"last"`` = deepest captured ``hs_`` layer. Layers that are not
-        captured are skipped with a note.
+        captured are skipped with a note. With generation their ``gen_pool`` activations are
+        the output-side embedding; without generation their prompt ``pool``.
     pool : str
-        Activation pool to read.
+        Prompt-side activation pool (input layer of the conditional model; output side only
+        when the run has no generation).
     methods : sequence of str
         Unconditional methods (subset of :data:`DEFAULT_METHODS`).
     conditional : bool
@@ -379,13 +523,17 @@ class AnomalousOutputDetector:
     seed : int
         Seeds the split, the cross-fitting folds and the isolation forest.
     embedder : Embedder or None
-        Optional text embedder for ``"output"`` embeddings (used by ``knn``, ``nearest_clean``
-        and the cluster view instead of activations).
+        Text embedder for the ``"output"`` embedding. With generation and
+        ``output_embedding="auto"``, an explicitly given embedder is used as the output-side
+        embedding (instead of ``gen_pool`` activations); if None and no ``gen_pool``
+        activations exist, :class:`HashingEmbedder` ``()`` is used. Without generation it
+        embeds the input texts (for ``knn`` / ``nearest_clean`` / clusters).
     fdr : bool
         Flag by BH q-value instead of p-value.
     input_layer : layer selector or None
-        Input-side layer for the conditional model; default: the shallowest captured ``hs_``
-        layer (it must differ from the output-side layer).
+        Input-side layer for the conditional model (read with the prompt ``pool``); default:
+        the shallowest captured ``hs_`` layer. It must not be the same array as the
+        output-side embedding.
     n_components : int
         Maximum PCA components per activation block.
     knn_k, lof_neighbors, n_estimators, ridge_alpha : method hyper-parameters.
@@ -394,23 +542,44 @@ class AnomalousOutputDetector:
     min_reference : int
         Minimum number of reference rows; ``fit`` raises below it.
     artifact_dir : path or None
-        Where the cluster CSV is written (a fresh temporary directory if None).
+        Where the cluster CSV is written. If None, a detector-owned temporary directory
+        (one per detector, removed by :meth:`close` or garbage collection).
     cluster_view : bool
         Compute the HDBSCAN cluster artifact.
     toxicity : ToxicityScorer or None
         Optional toxicity classifier passed to the feature extractor.
-    combine : {"fisher", "mean"}
-        Ensemble rule (see module docstring).
-    conditional_targets : {"activations", "scalars", "both"}
-        Targets of the conditional model; falls back to what is available.
+    combine : {"tippett", "fisher", "mean"}
+        Ensemble rule (see module docstring); default ``"tippett"``.
+    conditional_targets : {"activations", "scalars", "both", "separate"}
+        Targets of the conditional model; falls back to what is available. ``"separate"``
+        runs two conditional models: ``conditional`` (output-side activations) and
+        ``conditional_scalars`` (output-side scalar features).
     tail_fraction : float
         Share of top out-of-fold train scores used to fit the exponential tail.
     reference_vocab : bool
         Add the reference-vocabulary text features when the runs have generated text.
+    gen_pool : str
+        Pool of activations over the generated positions (``"gen_mean"``).
+    output_embedding : {"auto", "activation", "text"}
+        Output-side embedding source with generation: ``"auto"`` = explicit ``embedder`` if
+        given, else ``gen_pool`` activations if captured, else :class:`HashingEmbedder`;
+        ``"activation"`` = ``gen_pool`` only (none if missing, with a note); ``"text"`` =
+        always the text embedder.
+    conditional_components : int or None
+        Number of leading PCA components of each output-side block used as targets of the
+        conditional model (None = all ``n_components``).
+    conditional_layers : {"deepest", "all"}
+        ``"deepest"``: the conditional model regresses the output-side embedding on the
+        prompt ``pool`` of ``input_layer`` (docs/M2_SPEC.md). ``"all"``: when ``gen_pool``
+        activations exist, it regresses the ``gen_pool`` activations of *every* captured
+        ``hs_`` layer on the prompt ``pool`` of every captured ``hs_`` layer (falls back to
+        ``"deepest"`` otherwise).
 
     Attributes after ``fit`` include ``train_ids_``, ``calibration_ids_``,
     ``calibration_scores_``, ``calibrator_``, ``rank_reference_``, ``methods_used_``,
-    ``methods_skipped_``, ``scalar_cols_``, ``out_keys_``, ``in_key_``, ``notes_``.
+    ``methods_skipped_``, ``scalar_cols_``, ``out_keys_``, ``in_key_``, ``notes_``,
+    ``output_space_`` (``"activation:<key>:<pool>"``, ``"text:<Embedder class>"`` or None),
+    ``dominant_script_``, ``n_train_``, ``n_cal_``.
     """
 
     name = "anomalous_output"
@@ -418,7 +587,7 @@ class AnomalousOutputDetector:
     def __init__(
         self,
         alpha: float = 0.01,
-        calibration_fraction: float = 0.3,
+        calibration_fraction: float | None = None,
         activation_layers: Sequence[int | str] = ("last",),
         pool: str = "mean",
         methods: Sequence[str] = DEFAULT_METHODS,
@@ -438,15 +607,21 @@ class AnomalousOutputDetector:
         artifact_dir: str | Path | None = None,
         cluster_view: bool = True,
         toxicity: ToxicityScorer | None = None,
-        combine: str = "fisher",
-        conditional_targets: str = "activations",
+        combine: str = "tippett",
+        conditional_targets: str = "separate",
         tail_fraction: float = 0.1,
         reference_vocab: bool = True,
+        gen_pool: str = "gen_mean",
+        output_embedding: str = "auto",
+        conditional_components: int | None = 5,
+        conditional_layers: str = "all",
     ) -> None:
         if not 0.0 < float(alpha) <= 1.0:
             raise ValueError("alpha must be in (0, 1]")
-        if not 0.0 < float(calibration_fraction) < 1.0:
-            raise ValueError("calibration_fraction must be in (0, 1)")
+        if calibration_fraction is not None and not 0.0 < float(calibration_fraction) < 1.0:
+            raise ValueError("calibration_fraction must be in (0, 1) or None")
+        if output_embedding not in OUTPUT_EMBEDDINGS:
+            raise ValueError(f"output_embedding must be one of {OUTPUT_EMBEDDINGS}")
         unknown = [m for m in methods if m not in DEFAULT_METHODS]
         if unknown:
             raise ValueError(f"unknown methods {unknown}; valid: {DEFAULT_METHODS}")
@@ -463,7 +638,9 @@ class AnomalousOutputDetector:
         if n_components < 1 or knn_k < 1 or lof_neighbors < 1 or n_estimators < 1:
             raise ValueError("n_components, knn_k, lof_neighbors, n_estimators must be >= 1")
         self.alpha = float(alpha)
-        self.calibration_fraction = float(calibration_fraction)
+        self.calibration_fraction = (
+            None if calibration_fraction is None else float(calibration_fraction)
+        )
         self.activation_layers = tuple(activation_layers)
         self.pool = pool
         self.methods = tuple(dict.fromkeys(methods))
@@ -486,6 +663,17 @@ class AnomalousOutputDetector:
         self.conditional_targets = conditional_targets
         self.tail_fraction = float(tail_fraction)
         self.reference_vocab = bool(reference_vocab)
+        self.gen_pool = gen_pool
+        self.output_embedding = output_embedding
+        if conditional_layers not in CONDITIONAL_LAYERS:
+            raise ValueError(f"conditional_layers must be one of {CONDITIONAL_LAYERS}")
+        self.conditional_layers = conditional_layers
+        if conditional_components is not None and conditional_components < 1:
+            raise ValueError("conditional_components must be >= 1 or None")
+        self.conditional_components = (
+            None if conditional_components is None else int(conditional_components)
+        )
+        self._tmpdir: tempfile.TemporaryDirectory | None = None
         self._fitted = False
         self.requires: set[str] = self._requires_before_fit()
 
@@ -504,18 +692,21 @@ class AnomalousOutputDetector:
 
     # -- layer resolution ----------------------------------------------------------------
 
-    def _resolve_layers(self, run: RunHandle) -> tuple[list[str], str | None, list[str]]:
+    def _plan(self, run: RunHandle) -> dict[str, Any]:
+        """Decide which activations / embedder feed the output side and the input side."""
         notes: list[str] = []
         available = run.layers()
         hs = sorted((k for k in available if hidden_index(k) is not None), key=hidden_index)
         pools = set(run.manifest.pools or [])
+        has_gen = "generated_text" in run.outputs().columns
+        prompt_ok = True
         if available and self.pool not in pools:
             notes.append(
                 f"pool {self.pool!r} not captured (have {sorted(pools)}); "
-                "activation-based methods skipped"
+                "prompt-side activation methods skipped"
             )
-            return [], None, notes
-        out_keys: list[str] = []
+            prompt_ok = False
+        sel_keys: list[str] = []
         for sel in self.activation_layers:
             if sel == "last":
                 key = hs[-1] if hs else (available[-1] if available else None)
@@ -527,10 +718,56 @@ class AnomalousOutputDetector:
             if key is None or key not in available:
                 notes.append(f"output layer {sel!r} not captured; skipped")
                 continue
-            if key not in out_keys:
-                out_keys.append(key)
-        in_key: str | None = None
-        if self.conditional:
+            if key not in sel_keys:
+                sel_keys.append(key)
+        plan: dict[str, Any] = {
+            "prompt_keys": [],
+            "gen_keys": [],
+            "out_keys": [],
+            "out_blocks": [],
+            "in_key": None,
+            "in_keys": [],
+            "cond_out_blocks": [],
+            "embedder": None,
+            "output_space": None,
+            "has_gen": has_gen,
+        }
+        if has_gen:
+            use_text = self.output_embedding == "text" or (
+                self.output_embedding == "auto" and self.embedder is not None
+            )
+            if not use_text:
+                gk = [k for k in sel_keys if _has_pool(run, k, self.gen_pool)]
+                if gk:
+                    plan["gen_keys"] = gk
+                    plan["out_keys"] = list(gk)
+                    plan["out_blocks"] = [f"activation:{k}:{self.gen_pool}" for k in gk]
+                    plan["output_space"] = plan["out_blocks"][-1]
+                elif self.output_embedding == "activation":
+                    notes.append(
+                        f"no {self.gen_pool!r} activations captured; no output-side embedding"
+                    )
+                else:
+                    use_text = True
+                    notes.append(
+                        f"no {self.gen_pool!r} activations captured; output-side embedding = "
+                        "text embedder over the generated text (prompt pools do not see the "
+                        "output)"
+                    )
+            if use_text:
+                emb = self.embedder if self.embedder is not None else HashingEmbedder()
+                plan["embedder"] = emb
+                plan["out_blocks"] = ["output"]
+                plan["output_space"] = f"text:{type(emb).__name__}"
+        else:
+            plan["embedder"] = self.embedder
+            if prompt_ok:
+                plan["prompt_keys"] = list(sel_keys)
+                plan["out_keys"] = list(sel_keys)
+                plan["out_blocks"] = [f"activation:{k}:{self.pool}" for k in sel_keys]
+                if sel_keys:
+                    plan["output_space"] = plan["out_blocks"][-1]
+        if self.conditional and prompt_ok:
             if self.input_layer is None:
                 in_key = hs[0] if hs else None
             else:
@@ -544,23 +781,65 @@ class AnomalousOutputDetector:
                     "conditional model uses no input activations"
                 )
                 in_key = None
-            elif in_key in out_keys:
+            elif f"activation:{in_key}:{self.pool}" in plan["out_blocks"]:
                 notes.append(f"input layer {in_key} equals an output layer; conditional skipped")
                 in_key = None
-        if not out_keys:
+            if in_key is not None:
+                plan["in_key"] = in_key
+                plan["in_keys"] = [in_key]
+                plan["cond_out_blocks"] = list(plan["out_blocks"])
+                if self.conditional_layers == "all" and has_gen:
+                    # prompt pool of every captured hs layer as input; with gen pools, the
+                    # gen pool of every captured hs layer as output
+                    plan["in_keys"] = list(hs)
+                    if plan["gen_keys"]:
+                        gk = [k for k in hs if _has_pool(run, k, self.gen_pool)]
+                        plan["cond_out_blocks"] = [f"activation:{k}:{self.gen_pool}" for k in gk]
+                        plan["gen_keys"] = list(dict.fromkeys(plan["gen_keys"] + gk))
+                for k in plan["in_keys"]:
+                    if k not in plan["prompt_keys"]:
+                        plan["prompt_keys"].append(k)
+        if not plan["out_blocks"]:
             notes.append("no output-side activations; activation-based features skipped")
-        return out_keys, in_key, notes
+        plan["notes"] = notes
+        return plan
 
     # -- feature extraction --------------------------------------------------------------
 
-    def _features(self, run: RunHandle, keys: list[str]):
+    def _features(self, run: RunHandle, plan: dict[str, Any]):
         return extract_output_features(
             run,
-            activation_layers=keys,
+            activation_layers=plan["prompt_keys"],
             pool=self.pool,
-            embedder=self.embedder,
+            embedder=plan["embedder"],
             toxicity=self.toxicity,
+            extra_activations=[(k, self.gen_pool) for k in plan["gen_keys"]],
         )
+
+    def _reference_text_features(
+        self, scalars: pd.DataFrame, texts: list[list[str]]
+    ) -> pd.DataFrame:
+        """``REFERENCE_TEXT_FEATURES`` with the train-fitted script / length parameters."""
+        ratio = [
+            float(np.mean([tf.foreign_script_ratio(t, self.dominant_script_) for t in ts]))
+            if ts
+            else np.nan
+            for ts in texts
+        ]
+        x = np.log1p(scalars["out_chars"].to_numpy(dtype=float))
+        z = (x - self.len_center_) / self.len_scale_
+        return pd.DataFrame(
+            {
+                "out_foreign_script_ratio": ratio,
+                "out_len_short": np.maximum(0.0, -z),
+                "out_len_long": np.maximum(0.0, z),
+            },
+            index=scalars.index,
+        )
+
+    def _pca_block(self, emb: dict[str, np.ndarray], name: str) -> np.ndarray:
+        pca, sd = self.pcas_[name]
+        return pca.transform(np.asarray(emb[name], dtype=float)) / sd
 
     def _views(self, scalars: pd.DataFrame, emb: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
         """Transform raw features into the matrices the methods read (train-fitted maps)."""
@@ -576,23 +855,28 @@ class AnomalousOutputDetector:
             xs = np.zeros((n, 0))
         v["zs"] = np.clip(zs, -1e9, 1e9)
         blocks = [xs]
-        for key in self.out_keys_:
-            name = f"activation:{key}:{self.pool}"
+        for name in self.out_blocks_:
             pca, sd = self.pcas_[name]
             blocks.append(pca.transform(np.asarray(emb[name], dtype=float)) / sd)
         v["X"] = np.hstack(blocks) if blocks else np.zeros((n, 0))
         if self.emb_name_ is not None:
             E = np.asarray(emb[self.emb_name_], dtype=float) - self.emb_mean_
             v["E"] = E
+        if "conditional_scalars" in self.methods_used_:
+            v["TS"] = xs[:, self.target_idx_]
+        if "conditional" in self.methods_used_ or "conditional_scalars" in self.methods_used_:
+            v["I"] = np.hstack(
+                [self._pca_block(emb, f"activation:{k}:{self.pool}") for k in self.in_keys_]
+            )
         if "conditional" in self.methods_used_:
-            name = f"activation:{self.in_key_}:{self.pool}"
-            pca, sd = self.pcas_[name]
-            v["I"] = pca.transform(np.asarray(emb[name], dtype=float)) / sd
             parts = []
             if self.cond_targets_ in ("scalars", "both"):
                 parts.append(xs[:, self.target_idx_])
             if self.cond_targets_ in ("activations", "both"):
-                parts.extend(blocks[1:])
+                kc = self.conditional_components
+                for name in self.cond_out_blocks_:
+                    b = self._pca_block(emb, name)
+                    parts.append(b if kc is None else b[:, :kc])
             v["T"] = np.hstack(parts)
         return v
 
@@ -611,6 +895,8 @@ class AnomalousOutputDetector:
             return _KNN(self.knn_k)
         if m == "conditional":
             return _Conditional(self.ridge_alpha, self.rank_folds, self.seed)
+        if m == "conditional_scalars":
+            return _Conditional(self.ridge_alpha, self.rank_folds, self.seed, target="TS")
         raise ValueError(m)  # pragma: no cover
 
     # -- fit -------------------------------------------------------------------------------
@@ -631,17 +917,23 @@ class AnomalousOutputDetector:
                 "are needed"
             )
         notes: list[str] = []
-        out_keys, in_key, layer_notes = self._resolve_layers(reference)
-        notes += layer_notes
-        keys = out_keys + ([in_key] if in_key else [])
-        fs = self._features(reference, keys)
+        plan = self._plan(reference)
+        notes += plan["notes"]
+        out_keys, in_key = plan["out_keys"], plan["in_key"]
+        fs = self._features(reference, plan)
         scalars = fs.scalars
         ids = scalars.index.astype(str).to_numpy()
         if len(ids) < self.min_reference:
             raise ValueError(f"reference run has {len(ids)} rows (< {self.min_reference})")
 
         # -- split
-        is_cal = split_reference(ids, self.calibration_fraction, self.seed)
+        if self.calibration_fraction is None:
+            target = default_calibration_size(len(ids))
+            if not 0 < target < len(ids):
+                raise ValueError(f"split too small: n={len(ids)}, n_cal={target}")
+            is_cal = split_reference_count(ids, target, self.seed)
+        else:
+            is_cal = split_reference(ids, self.calibration_fraction, self.seed)
         n_cal, n_train = int(is_cal.sum()), int((~is_cal).sum())
         if n_cal < 1 or n_train < max(10, self.rank_folds * 2):
             raise ValueError(f"split too small: n_train={n_train}, n_cal={n_cal}")
@@ -667,6 +959,22 @@ class AnomalousOutputDetector:
                     vals[i] = _vocab_features(words[i], cnt)
             scalars = scalars.copy()
             scalars[list(VOCAB_FEATURES)] = vals
+
+        # -- reference-relative script / length features (parameters from train rows only)
+        self.dominant_script_: str | None = None
+        texts = _row_texts(reference) if plan["has_gen"] else None
+        if texts is not None and "out_chars" in scalars.columns:
+            self.dominant_script_ = _dominant_script([texts[i] for i in tr])
+            x = np.log1p(scalars["out_chars"].to_numpy(dtype=float)[tr])
+            x = x[np.isfinite(x)]
+            self.len_center_ = float(np.median(x)) if x.size else 0.0
+            sc = float(1.4826 * np.median(np.abs(x - self.len_center_))) if x.size else 0.0
+            if not sc > 1e-9:
+                sc = float(np.std(x, ddof=1)) if x.size > 1 else 0.0
+            self.len_scale_ = sc if sc > 1e-9 else 1.0
+            scalars = scalars.copy()
+            extra = self._reference_text_features(scalars, texts)
+            scalars[list(REFERENCE_TEXT_FEATURES)] = extra.to_numpy()
 
         # -- scalar preprocessing (train only)
         S_tr = scalars.iloc[tr]
@@ -705,10 +1013,12 @@ class AnomalousOutputDetector:
                 f"{self.constant_features_}"
             )
 
-        # -- activation PCA (train only)
+        # -- activation / embedding PCA (train only)
         self.pcas_: dict[str, tuple[PCA, np.ndarray]] = {}
-        for key in keys:
-            name = f"activation:{key}:{self.pool}"
+        block_names = list(plan["out_blocks"])
+        block_names += [f"activation:{k}:{self.pool}" for k in plan["in_keys"]]
+        block_names += plan["cond_out_blocks"]
+        for name in dict.fromkeys(block_names):
             A = np.asarray(fs.embeddings[name], dtype=float)
             k = max(1, min(self.n_components, n_train - 1, A.shape[1]))
             pca = PCA(n_components=k, random_state=self.seed).fit(A[tr])
@@ -717,19 +1027,24 @@ class AnomalousOutputDetector:
             self.pcas_[name] = (pca, sd)
         self.out_keys_ = out_keys
         self.in_key_ = in_key
+        self.in_keys_ = list(plan["in_keys"])
+        self.cond_out_blocks_ = list(plan["cond_out_blocks"])
+        self.out_blocks_ = list(plan["out_blocks"])
+        self.output_space_ = plan["output_space"]
+        self.plan_ = {k: plan[k] for k in ("prompt_keys", "gen_keys", "embedder", "has_gen")}
 
         # -- embedding used by knn / nearest_clean / clusters
         if "output" in fs.embeddings:
             self.emb_name_ = "output"
-        elif out_keys:
-            self.emb_name_ = f"activation:{out_keys[-1]}:{self.pool}"
+        elif self.out_blocks_:
+            self.emb_name_ = self.out_blocks_[-1]
         else:
             self.emb_name_ = None
         if self.emb_name_ is not None:
             self.emb_mean_ = np.asarray(fs.embeddings[self.emb_name_], dtype=float)[tr].mean(0)
 
         # -- which methods can run
-        has_x = bool(keep) or bool(out_keys)
+        has_x = bool(keep) or bool(self.out_blocks_)
         used: list[str] = []
         skipped: dict[str, str] = {}
         for m in self.methods:
@@ -742,8 +1057,11 @@ class AnomalousOutputDetector:
             else:
                 used.append(m)
         if self.conditional:
-            has_s, has_a = len(self.target_idx_) > 0, bool(out_keys)
+            has_s, has_a = len(self.target_idx_) > 0, bool(self.out_blocks_)
             want = self.conditional_targets
+            separate = want == "separate"
+            if separate:
+                want = "activations"
             eff = {
                 "activations": "activations" if has_a else ("scalars" if has_s else None),
                 "scalars": "scalars" if has_s else ("activations" if has_a else None),
@@ -762,10 +1080,19 @@ class AnomalousOutputDetector:
                 skipped["conditional"] = "no input-side activation layer"
             elif eff is None:
                 skipped["conditional"] = "no output-side targets"
+            elif separate and not has_a:
+                skipped["conditional"] = "no output-side activations"
             else:
                 if eff != want:
                     notes.append(f"conditional targets {want!r} unavailable; using {eff!r}")
                 used.append("conditional")
+            if separate:
+                if in_key is None:
+                    skipped["conditional_scalars"] = "no input-side activation layer"
+                elif not has_s:
+                    skipped["conditional_scalars"] = "no output-side scalar targets"
+                else:
+                    used.append("conditional_scalars")
         if not used:
             raise ValueError(f"no detection method can run on this reference: {skipped}")
         self.methods_used_ = used
@@ -813,10 +1140,12 @@ class AnomalousOutputDetector:
         self.reference_run_id_ = reference.run_id
         self.notes_ = notes
         self.n_train_, self.n_cal_ = n_train, n_cal
-        self.requires = {"outputs", "reference_run"} | {
-            f"activations:{k}:{self.pool}" for k in keys
-        }
-        if self.embedder is not None:
+        self.requires = (
+            {"outputs", "reference_run"}
+            | {f"activations:{k}:{self.pool}" for k in plan["prompt_keys"]}
+            | {f"activations:{k}:{self.gen_pool}" for k in plan["gen_keys"]}
+        )
+        if plan["embedder"] is not None and not plan["has_gen"]:
             self.requires.add("probe_items")
         self._fitted = True
 
@@ -867,6 +1196,8 @@ class AnomalousOutputDetector:
         with np.errstate(invalid="ignore"):
             lp = -np.log(p)
         valid = ~np.isnan(lp)
+        if self.combine == "tippett":
+            return np.where(valid.any(axis=1), np.where(valid, lp, -np.inf).max(axis=1), np.nan)
         return np.where(valid.any(axis=1), np.where(valid, lp, 0.0).sum(axis=1), np.nan)
 
     def _method_scores(self, view: dict[str, np.ndarray]) -> pd.DataFrame:
@@ -887,15 +1218,21 @@ class AnomalousOutputDetector:
         """
         if not self._fitted:
             raise RuntimeError("AnomalousOutputDetector is not fitted; call fit() first")
-        keys = self.out_keys_ + ([self.in_key_] if self.in_key_ else [])
+        need = [(k, self.pool) for k in self.plan_["prompt_keys"]] + [
+            (k, self.gen_pool) for k in self.plan_["gen_keys"]
+        ]
         avail = run.layers()
-        missing_layers = [k for k in keys if k not in avail]
-        if missing_layers or (keys and self.pool not in (run.manifest.pools or [])):
+        missing = [
+            f"{k}:{pl}"
+            for k, pl in need
+            if k not in avail
+            or (pl not in (run.manifest.pools or []) and not _has_pool(run, k, pl))
+        ]
+        if missing:
             raise ValueError(
-                f"run {run.run_id} lacks activations {missing_layers or keys} "
-                f"(pool {self.pool!r}) that the detector was fitted on"
+                f"run {run.run_id} lacks activations {missing} that the detector was fitted on"
             )
-        fs = self._features(run, keys)
+        fs = self._features(run, self.plan_)
         scalars = fs.scalars
         if self.vocab_ is not None:
             words = _row_words(run)
@@ -904,6 +1241,12 @@ class AnomalousOutputDetector:
                 scalars[list(VOCAB_FEATURES)] = np.array(
                     [_vocab_features(w, self.vocab_) for w in words]
                 ).reshape(-1, 2)
+        if self.dominant_script_ is not None:
+            texts = _row_texts(run)
+            if texts is not None and "out_chars" in scalars.columns:
+                scalars = scalars.copy()
+                extra = self._reference_text_features(scalars, texts)
+                scalars[list(REFERENCE_TEXT_FEATURES)] = extra.to_numpy()
         n = len(scalars)
         notes = list(self.notes_)
         missing_feats = [c for c in self.scalar_cols_ if c not in scalars.columns]
@@ -948,7 +1291,8 @@ class AnomalousOutputDetector:
         binom_p = float(sps.binomtest(n_le, n, self.alpha, alternative="greater").pvalue)
         # Calibration-aware test: given exchangeability the conditional FPR is
         # Beta(k, n_cal + 1 - k), k = floor(alpha (n_cal + 1)), so the count is beta-binomial.
-        k = int(math.floor(self.alpha * (self.n_cal_ + 1) + 1e-9))
+        cond = conditional_fpr(self.alpha, self.n_cal_)
+        k = cond["k"]
         if 0 < k <= self.n_cal_:
             bb_p = float(sps.betabinom.sf(n_le - 1, n, k, self.n_cal_ + 1 - k))
         else:
@@ -978,8 +1322,13 @@ class AnomalousOutputDetector:
             ),
             "betabinom_p_value": bb_p,
             "output_layers": list(self.out_keys_),
+            "output_space": self.output_space_,
             "input_layer": self.in_key_,
+            "conditional_input_layers": list(self.in_keys_),
+            "conditional_output_space": list(self.cond_out_blocks_),
             "pool": self.pool,
+            "gen_pool": self.gen_pool,
+            "conditional_fpr": cond,
             "embedding_space": self.ref_space_,
             "features": list(self.scalar_cols_),
             "notes": notes,
@@ -990,9 +1339,53 @@ class AnomalousOutputDetector:
                 f"calibration set ({self.n_cal_}) too small for alpha={self.alpha}: "
                 "nothing can be flagged"
             )
+        elif self.n_cal_ < TARGET_N_CAL:
+            summary["notes"].append(
+                f"calibration set ({self.n_cal_}) < {TARGET_N_CAL}: given this calibration set "
+                f"the realised FPR is Beta({k}, {self.n_cal_ + 1 - k}) distributed, mean "
+                f"{cond['mean']:.4f}, 90% interval [{cond['q05']:.4f}, {cond['q95']:.4f}]; "
+                "use a larger reference for a tighter per-run FPR"
+            )
+        if self.fdr and n / (self.n_cal_ + 1) > self.alpha:
+            need_k = math.ceil(n / (self.alpha * (self.n_cal_ + 1)) - 1e-9)
+            summary["notes"].append(
+                f"fdr: m/(n_cal+1) = {n}/{self.n_cal_ + 1} = {n / (self.n_cal_ + 1):.3g} > "
+                f"alpha={self.alpha}; the smallest attainable p-value 1/(n_cal+1) cannot reach "
+                f"BH level alpha/m for a single row, so rows are flagged only if at least "
+                f"{need_k} of them reach the minimum p-value; a larger calibration set (or "
+                "fdr=False) is needed to flag isolated anomalies"
+            )
         json.dumps(summary)  # fail loudly if not serialisable
         flags = frame[frame["flag"]].copy()
         return DetectorResult(scores=frame, flags=flags, summary=summary, artifacts=artifacts)
+
+    # -- artifact directory ---------------------------------------------------------------------
+
+    def temp_dir(self) -> Path:
+        """The detector-owned temporary artifact directory (created on first use).
+
+        One directory per detector, reused by every ``score`` call; removed by :meth:`close`,
+        or by ``tempfile.TemporaryDirectory``'s finaliser when the detector is garbage-collected
+        or the interpreter exits. Not used when ``artifact_dir`` is given.
+        """
+        if self._tmpdir is None:
+            self._tmpdir = tempfile.TemporaryDirectory(prefix="anomalous_output_")
+        return Path(self._tmpdir.name)
+
+    def close(self) -> None:
+        """Delete the temporary artifact directory (if any). Artifacts written to an explicit
+        ``artifact_dir`` are left alone. The detector stays usable."""
+        if self._tmpdir is not None:
+            self._tmpdir.cleanup()
+            self._tmpdir = None
+
+    def __enter__(self) -> AnomalousOutputDetector:
+        """Context-manager support: ``with AnomalousOutputDetector() as det: ...``."""
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        """Calls :meth:`close`."""
+        self.close()
 
     # -- evidence ----------------------------------------------------------------------------
 
@@ -1055,7 +1448,7 @@ class AnomalousOutputDetector:
             out_dir = self.artifact_dir
             out_dir.mkdir(parents=True, exist_ok=True)
         else:
-            out_dir = Path(tempfile.mkdtemp(prefix="anomalous_output_"))
+            out_dir = self.temp_dir()
         safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in run.run_id)
         path = out_dir / f"clusters_{safe}.csv"
         table.to_csv(path, index=False)
