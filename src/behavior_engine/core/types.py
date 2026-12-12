@@ -104,7 +104,9 @@ class RunManifest:
     ``layer_keys`` maps each requested selector (as a string) to its canonical store
     key (see ``core.layers``). ``hidden_sizes`` maps store key -> activation width.
     ``status`` is ``running`` while the harness writes and ``complete`` at the end;
-    readers must refuse runs that are not ``complete``.
+    readers must refuse runs that are not ``complete``. A failed run has status
+    ``failed`` and ``error`` set. ``warnings`` collects non-fatal issues (e.g. fp16
+    overflow when casting activations for storage).
     """
 
     run_id: str
@@ -126,6 +128,8 @@ class RunManifest:
     environment: dict[str, str]
     status: str = "running"
     duration_seconds: float | None = None
+    error: str | None = None
+    warnings: list[str] = field(default_factory=list)
     schema_version: int = 1
 
 

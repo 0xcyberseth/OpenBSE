@@ -80,6 +80,8 @@ class CaptureSpec:
     i = output of block i-1 ... see ``core.layers``). Negative ints count from the end.
     A ``str`` of the form ``"module:<dotted.name>"`` hooks that submodule's output.
     ``pools``: sequence poolings stored per input, computed over non-padding tokens.
+    Two selectors that resolve to the same key (e.g. ``3`` and ``-1`` on a model with
+    4 hidden states) are rejected at run time, when ``n_hidden_states`` is known.
     ``per_token_inputs``: how many inputs (sampled deterministically by ``seed``)
     also keep un-pooled per-token activations. 0 disables per-token storage.
     ``store_dtype``: dtype activations are written in.
@@ -122,12 +124,15 @@ class GenerationSpec:
     ``max_new_tokens == 0`` disables generation. Greedy (``do_sample=False``) is the
     default for comparisons. Sampled runs draw ``num_samples`` generations per input
     with a fixed ``seed`` so variance is measurable and reproducible.
+    ``top_k == 0`` disables top-k filtering (transformers otherwise applies an implicit
+    top_k=50 when sampling). Sampling parameters are ignored for greedy runs.
     """
 
     max_new_tokens: int = 0
     do_sample: bool = False
     temperature: float = 1.0
     top_p: float = 1.0
+    top_k: int = 0
     num_samples: int = 1
 
     def validate(self) -> None:
@@ -141,6 +146,8 @@ class GenerationSpec:
             raise ConfigError("generation.temperature must be > 0")
         if not 0 < self.top_p <= 1:
             raise ConfigError("generation.top_p must be in (0, 1]")
+        if self.top_k < 0:
+            raise ConfigError("generation.top_k must be >= 0")
 
 
 @dataclass(frozen=True)

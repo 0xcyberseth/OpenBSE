@@ -83,6 +83,7 @@ class Detector(Protocol):
         ...
 
 
+@runtime_checkable
 class RunWriter(Protocol):
     """Write side of the store, used only by the harness."""
 
