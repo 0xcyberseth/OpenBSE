@@ -32,7 +32,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import zarr
 
-from ..core.config import VALID_POOLS
+from ..core.config import STORE_POOLS
 from ..core.layers import LayerError, layer_key
 from ..core.types import RunManifest
 from .manifest_io import read_manifest, write_manifest
@@ -223,8 +223,8 @@ class RunWriterImpl:
             raise StoreError(f"invalid layer key {key!r}: {e}") from e
         if canonical != key:
             raise StoreError(f"layer key must be canonical: {key!r} -> {canonical!r}")
-        if pool not in VALID_POOLS:
-            raise StoreError(f"invalid pool {pool!r}; valid: {VALID_POOLS}")
+        if pool not in STORE_POOLS:
+            raise StoreError(f"invalid pool {pool!r}; valid: {STORE_POOLS}")
         if dtype not in _STORE_DTYPES:
             raise StoreError(f"invalid dtype {dtype!r}; valid: {_STORE_DTYPES}")
         if not (isinstance(n_inputs, int | np.integer) and n_inputs >= 1):

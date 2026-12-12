@@ -23,6 +23,13 @@ DType = Literal["float32", "float16", "bfloat16"]
 
 VALID_TASKS: tuple[str, ...] = ("causal_lm", "seq_cls", "base")
 VALID_POOLS: tuple[str, ...] = ("mean", "last", "first")
+#: Pools over the *generated* positions of a teacher-forced pass over prompt + generation.
+GENERATED_POOL_PREFIX = "gen_"
+VALID_GENERATED_POOLS: tuple[str, ...] = ("mean", "last")
+#: Every pool name the store accepts: prompt pools plus ``gen_mean`` / ``gen_last``.
+STORE_POOLS: tuple[str, ...] = VALID_POOLS + tuple(
+    GENERATED_POOL_PREFIX + p for p in VALID_GENERATED_POOLS
+)
 VALID_DTYPES: tuple[str, ...] = ("float32", "float16", "bfloat16")
 VALID_STORE_DTYPES: tuple[str, ...] = ("float16", "float32")
 
@@ -123,6 +130,11 @@ class CaptureSpec:
     ``per_token_inputs``: how many inputs (sampled deterministically by ``seed``)
     also keep un-pooled per-token activations. 0 disables per-token storage.
     ``store_dtype``: dtype activations are written in.
+    ``generated_pools``: also capture activations that *see the generated text*. After
+    generation, the harness runs a teacher-forced forward pass over prompt + generated tokens
+    (sample 0 when ``num_samples > 1``) and pools each captured layer over the generated
+    positions only; stored as pools ``gen_mean`` / ``gen_last``. The ordinary pools always
+    describe the prompt alone. Requires generation (``max_new_tokens > 0``).
     ``fp16_overflow``: what to do when casting to float16 turns finite values into inf
     (residual streams of some models exceed 65504). ``error`` (default) fails the run
     with a message suggesting ``store_dtype: float32``; ``warn`` stores the inf values
@@ -134,6 +146,7 @@ class CaptureSpec:
     per_token_inputs: int = 0
     store_dtype: Literal["float16", "float32"] = "float16"
     fp16_overflow: Literal["error", "warn"] = "error"
+    generated_pools: tuple[Literal["mean", "last"], ...] = ()
 
     def validate(self) -> None:
         _check("capture.layers", self.layers, tuple)
@@ -160,6 +173,14 @@ class CaptureSpec:
             raise ConfigError("capture.pools contains duplicates")
         if self.per_token_inputs < 0:
             raise ConfigError("capture.per_token_inputs must be >= 0")
+        _check("capture.generated_pools", self.generated_pools, tuple)
+        for p in self.generated_pools:
+            if p not in VALID_GENERATED_POOLS:
+                raise ConfigError(
+                    f"capture.generated_pools entries must be in {VALID_GENERATED_POOLS}, got {p!r}"
+                )
+        if len(set(self.generated_pools)) != len(self.generated_pools):
+            raise ConfigError("capture.generated_pools contains duplicates")
         if self.fp16_overflow not in ("error", "warn"):
             raise ConfigError("capture.fp16_overflow must be 'error' or 'warn'")
         if self.store_dtype not in VALID_STORE_DTYPES:
@@ -238,6 +259,10 @@ class RunConfig:
             raise ConfigError("max_length must be >= 1")
         if self.top_k < 1:
             raise ConfigError("top_k must be >= 1")
+        if self.capture.generated_pools and self.generation.max_new_tokens == 0:
+            raise ConfigError("capture.generated_pools requires generation.max_new_tokens > 0")
+        if self.capture.generated_pools and not self.capture.layers:
+            raise ConfigError("capture.generated_pools requires capture.layers")
         if self.generation.max_new_tokens > 0 and self.model.task != "causal_lm":
             raise ConfigError("generation is only supported for task='causal_lm'")
 
@@ -268,7 +293,7 @@ class RunConfig:
         except TypeError as e:
             raise ConfigError(str(e)) from None
         cap = dict(d.pop("capture", {}) or {})
-        for key in ("layers", "pools"):
+        for key in ("layers", "pools", "generated_pools"):
             if key in cap:
                 if not isinstance(cap[key], (list, tuple)):
                     raise ConfigError(f"capture.{key} must be a list, got {cap[key]!r}")

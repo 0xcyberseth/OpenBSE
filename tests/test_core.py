@@ -70,6 +70,15 @@ class TestRunConfig:
             dict(generation=GenerationSpec(do_sample=True, temperature=0)),
             dict(generation=GenerationSpec(do_sample=True, top_p=0)),
             dict(generation=GenerationSpec(do_sample=True, top_k=-1)),
+            dict(capture=CaptureSpec(layers=(1,), generated_pools=("mean",))),
+            dict(
+                capture=CaptureSpec(layers=(1,), generated_pools=("first",)),
+                generation=GenerationSpec(max_new_tokens=4),
+            ),
+            dict(
+                capture=CaptureSpec(generated_pools=("mean",)),
+                generation=GenerationSpec(max_new_tokens=4),
+            ),
             dict(model=ModelSpec("m", task="seq_cls"), generation=GenerationSpec(max_new_tokens=4)),
             dict(model=ModelSpec("m", task="nope")),
             dict(model=ModelSpec("")),
