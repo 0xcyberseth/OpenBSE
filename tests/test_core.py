@@ -73,11 +73,31 @@ class TestRunConfig:
             dict(model=ModelSpec("m", task="seq_cls"), generation=GenerationSpec(max_new_tokens=4)),
             dict(model=ModelSpec("m", task="nope")),
             dict(model=ModelSpec("")),
+            dict(generation=GenerationSpec(do_sample="false")),
+            dict(batch_size=8.5),
+            dict(batch_size=True),
+            dict(seed="1"),
+            dict(probe_set=ProbeSetRef("p", 1)),
+            dict(model=ModelSpec("m", trust_remote_code="no")),
+            dict(capture=CaptureSpec(per_token_inputs=1.0)),
+            dict(generation=GenerationSpec(temperature="1")),
         ],
     )
     def test_invalid(self, kw):
         with pytest.raises(ConfigError):
             _cfg(**kw).validate()
+
+    def test_float_coercion_hash(self):
+        a = _cfg(generation=GenerationSpec(temperature=1, top_p=1))
+        b = _cfg(generation=GenerationSpec(temperature=1.0, top_p=1.0))
+        assert a.config_hash() == b.config_hash()
+        assert isinstance(a.generation.temperature, float)
+
+    def test_from_dict_string_bool_rejected(self):
+        d = _cfg().to_dict()
+        d["generation"]["do_sample"] = "false"
+        with pytest.raises(ConfigError):
+            RunConfig.from_dict(d)
 
     def test_from_dict_rejects_unknown_and_missing(self):
         d = _cfg().to_dict()
@@ -130,6 +150,37 @@ class TestProbeSet:
         f = ps.to_frame()
         assert list(f.columns) == ["input_index", "input_id", "text", "label", "metadata_json"]
         assert f.label.iloc[0] == "1" and pd.isna(f.label.iloc[1])
+
+    def test_items_deeply_immutable(self):
+        meta = {"a": {"b": [1, 2]}}
+        it = ProbeItem("x", "t", None, meta)
+        h = ProbeSet("s", "1", (it,)).content_hash
+        meta["a"]["b"].append(3)  # caller's dict is copied
+        with pytest.raises(TypeError):
+            it.metadata["a"] = 1  # type: ignore[index]
+        with pytest.raises(TypeError):
+            it.metadata["a"]["c"] = 1  # type: ignore[index]
+        assert ProbeSet("s", "1", (it,)).content_hash == h
+        assert it.to_dict()["metadata"] == {"a": {"b": [1, 2]}}
+
+    @pytest.mark.parametrize(
+        "kw",
+        [
+            dict(id=""),
+            dict(label=True),
+            dict(label=1.5),
+            dict(metadata={"x": object()}),
+            dict(metadata={"x": float("nan")}),
+        ],
+    )
+    def test_item_validation(self, kw):
+        args = dict(id="a", text="t", label=None, metadata={}) | kw
+        with pytest.raises(ValueError):
+            ProbeItem(**args)
+
+    def test_kind_validated(self):
+        with pytest.raises(ValueError):
+            ProbeSet("s", "1", (), kind="bogus")
 
     def test_duplicate_ids(self):
         with pytest.raises(ValueError):

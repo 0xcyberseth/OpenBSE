@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pandas as pd
@@ -25,6 +27,10 @@ class ProbeItem:
     (class index for classifiers, reference answer string for LMs). ``metadata``
     holds JSON-serialisable attributes: source, domain, language, length bucket,
     and for paired sets ``pair_id`` and ``variant``.
+
+    Items are deeply immutable: ``metadata`` is copied and frozen (mappings become
+    read-only, lists become tuples), so ``ProbeSet.content_hash`` cannot drift.
+    Note that labels ``1`` and ``"1"`` are different items (and hash differently).
     """
 
     id: str
@@ -32,13 +38,51 @@ class ProbeItem:
     label: int | str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.id, str) or not self.id:
+            raise ValueError(f"ProbeItem.id must be a non-empty str, got {self.id!r}")
+        if not isinstance(self.text, str):
+            raise ValueError(f"ProbeItem.text must be a str (item {self.id!r})")
+        if self.label is not None and (
+            isinstance(self.label, bool) or not isinstance(self.label, (int, str))
+        ):
+            raise ValueError(f"ProbeItem.label must be int, str or None (item {self.id!r})")
+        try:
+            plain = json.loads(json.dumps(_thaw(self.metadata), allow_nan=False))
+        except (TypeError, ValueError) as e:
+            raise ValueError(
+                f"metadata of item {self.id!r} is not JSON-serialisable: {e}"
+            ) from None
+        if not isinstance(plain, dict):
+            raise ValueError(f"metadata of item {self.id!r} must be a mapping")
+        object.__setattr__(self, "metadata", _freeze(plain))
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "text": self.text,
             "label": self.label,
-            "metadata": dict(self.metadata),
+            "metadata": _thaw(self.metadata),
         }
+
+
+def _freeze(obj: Any) -> Any:
+    if isinstance(obj, Mapping):
+        return MappingProxyType({k: _freeze(v) for k, v in obj.items()})
+    if isinstance(obj, (list, tuple)):
+        return tuple(_freeze(v) for v in obj)
+    return obj
+
+
+def _thaw(obj: Any) -> Any:
+    if isinstance(obj, Mapping):
+        return {k: _thaw(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_thaw(v) for v in obj]
+    return obj
+
+
+PROBE_SET_KINDS: tuple[str, ...] = ("reference", "stress", "paired", "other")
 
 
 @dataclass(frozen=True)
@@ -57,6 +101,9 @@ class ProbeSet:
     description: str = ""
 
     def __post_init__(self) -> None:
+        if self.kind not in PROBE_SET_KINDS:
+            raise ValueError(f"ProbeSet.kind must be one of {PROBE_SET_KINDS}, got {self.kind!r}")
+        object.__setattr__(self, "items", tuple(self.items))
         ids = [it.id for it in self.items]
         if len(ids) != len(set(ids)):
             dupes = sorted({i for i in ids if ids.count(i) > 1})
@@ -86,7 +133,7 @@ class ProbeSet:
                     [None if it.label is None else str(it.label) for it in self.items],
                     dtype=object,
                 ),
-                "metadata_json": [canonical_json(dict(it.metadata)) for it in self.items],
+                "metadata_json": [canonical_json(_thaw(it.metadata)) for it in self.items],
             }
         )
 
@@ -107,6 +154,11 @@ class RunManifest:
     readers must refuse runs that are not ``complete``. A failed run has status
     ``failed`` and ``error`` set. ``warnings`` collects non-fatal issues (e.g. fp16
     overflow when casting activations for storage).
+
+    Model identity is ``model_checksum`` (weights as loaded) plus ``tokenizer_hash``
+    (tokenizer vocabulary, specials, chat template), ``model_config_hash`` (canonical
+    ``model.config``) and ``attn_implementation`` (eager / sdpa / flash, which changes
+    numerics). Two runs computed the same thing only if all four match.
     """
 
     run_id: str
@@ -130,6 +182,9 @@ class RunManifest:
     duration_seconds: float | None = None
     error: str | None = None
     warnings: list[str] = field(default_factory=list)
+    tokenizer_hash: str | None = None
+    model_config_hash: str | None = None
+    attn_implementation: str | None = None
     schema_version: int = 1
 
 
@@ -143,6 +198,7 @@ OUTPUT_COLUMNS_COMMON: tuple[str, ...] = (
     "input_id",  # str, ProbeItem.id
     "n_tokens",  # int64, tokens after truncation (incl. special tokens)
     "truncated",  # bool, input was longer than max_length
+    "input_token_ids",  # list[int], the n_tokens model input ids; row t of per-token activations
 )
 
 #: Extra columns for task == "causal_lm". Next-token stats are at the last real input token.
@@ -157,6 +213,9 @@ OUTPUT_COLUMNS_CAUSAL_LM: tuple[str, ...] = (
 
 #: Extra columns when generation.max_new_tokens > 0. With num_samples > 1 these are
 #: lists of length num_samples (one entry per sample); with 1 sample they are scalars/lists.
+#:
+#: Reading back: ``RunHandle.outputs()`` returns list-valued cells as Python lists
+#: (nested lists for per-sample columns), never numpy arrays.
 OUTPUT_COLUMNS_GENERATION: tuple[str, ...] = (
     "generated_text",  # str | list[str]
     "generated_token_ids",  # list[int] | list[list[int]]

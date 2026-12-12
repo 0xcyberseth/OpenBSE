@@ -31,6 +31,31 @@ class ConfigError(ValueError):
     """Raised when a configuration is invalid."""
 
 
+def _check(name: str, value: Any, kind: type | tuple[type, ...], *, optional: bool = False) -> None:
+    """Strict type check: bools are never accepted as ints, ints never as bools."""
+    if optional and value is None:
+        return
+    kinds = kind if isinstance(kind, tuple) else (kind,)
+    if isinstance(value, bool) and bool not in kinds:
+        raise ConfigError(f"{name} must be {_kind_name(kinds)}, got bool {value!r}")
+    if not isinstance(value, kinds):
+        raise ConfigError(
+            f"{name} must be {_kind_name(kinds)}, got {type(value).__name__} {value!r}"
+        )
+
+
+def _kind_name(kinds: tuple[type, ...]) -> str:
+    return " or ".join(k.__name__ for k in kinds)
+
+
+def _as_float(obj: Any, *names: str) -> None:
+    """Coerce int fields to float in a frozen dataclass so 1 and 1.0 hash the same."""
+    for n in names:
+        v = getattr(obj, n)
+        if isinstance(v, int) and not isinstance(v, bool):
+            object.__setattr__(obj, n, float(v))
+
+
 @dataclass(frozen=True)
 class ModelSpec:
     """Which model to load and how.
@@ -51,6 +76,12 @@ class ModelSpec:
     trust_remote_code: bool = False
 
     def validate(self) -> None:
+        _check("model.name_or_path", self.name_or_path, str)
+        _check("model.revision", self.revision, str, optional=True)
+        _check("model.task", self.task, str)
+        _check("model.dtype", self.dtype, str)
+        _check("model.device", self.device, str)
+        _check("model.trust_remote_code", self.trust_remote_code, bool)
         if not self.name_or_path:
             raise ConfigError("model.name_or_path must be non-empty")
         if self.task not in VALID_TASKS:
@@ -67,6 +98,8 @@ class ProbeSetRef:
     version: str
 
     def validate(self) -> None:
+        _check("probe_set.name", self.name, str)
+        _check("probe_set.version", self.version, str)
         if not self.name or not self.version:
             raise ConfigError("probe_set.name and probe_set.version must be non-empty")
 
@@ -85,14 +118,23 @@ class CaptureSpec:
     ``per_token_inputs``: how many inputs (sampled deterministically by ``seed``)
     also keep un-pooled per-token activations. 0 disables per-token storage.
     ``store_dtype``: dtype activations are written in.
+    ``fp16_overflow``: what to do when casting to float16 turns finite values into inf
+    (residual streams of some models exceed 65504). ``error`` (default) fails the run
+    with a message suggesting ``store_dtype: float32``; ``warn`` stores the inf values
+    and records a warning in the manifest.
     """
 
     layers: tuple[int | str, ...] = ()
     pools: tuple[Pool, ...] = ("mean", "last")
     per_token_inputs: int = 0
     store_dtype: Literal["float16", "float32"] = "float16"
+    fp16_overflow: Literal["error", "warn"] = "error"
 
     def validate(self) -> None:
+        _check("capture.layers", self.layers, tuple)
+        _check("capture.pools", self.pools, tuple)
+        _check("capture.per_token_inputs", self.per_token_inputs, int)
+        _check("capture.store_dtype", self.store_dtype, str)
         for layer in self.layers:
             if isinstance(layer, bool) or not isinstance(layer, (int, str)):
                 raise ConfigError(f"capture.layers entries must be int or str, got {layer!r}")
@@ -113,6 +155,8 @@ class CaptureSpec:
             raise ConfigError("capture.pools contains duplicates")
         if self.per_token_inputs < 0:
             raise ConfigError("capture.per_token_inputs must be >= 0")
+        if self.fp16_overflow not in ("error", "warn"):
+            raise ConfigError("capture.fp16_overflow must be 'error' or 'warn'")
         if self.store_dtype not in VALID_STORE_DTYPES:
             raise ConfigError(f"capture.store_dtype must be in {VALID_STORE_DTYPES}")
 
@@ -135,7 +179,16 @@ class GenerationSpec:
     top_k: int = 0
     num_samples: int = 1
 
+    def __post_init__(self) -> None:
+        _as_float(self, "temperature", "top_p")
+
     def validate(self) -> None:
+        _check("generation.max_new_tokens", self.max_new_tokens, int)
+        _check("generation.do_sample", self.do_sample, bool)
+        _check("generation.temperature", self.temperature, float)
+        _check("generation.top_p", self.top_p, float)
+        _check("generation.top_k", self.top_k, int)
+        _check("generation.num_samples", self.num_samples, int)
         if self.max_new_tokens < 0:
             raise ConfigError("generation.max_new_tokens must be >= 0")
         if self.num_samples < 1:
@@ -169,6 +222,11 @@ class RunConfig:
         self.probe_set.validate()
         self.capture.validate()
         self.generation.validate()
+        for n in ("batch_size", "max_length", "top_k", "seed"):
+            _check(n, getattr(self, n), int)
+        _check("tags", self.tags, tuple)
+        for t in self.tags:
+            _check("tags[]", t, str)
         if self.batch_size < 1:
             raise ConfigError("batch_size must be >= 1")
         if self.max_length < 1:
