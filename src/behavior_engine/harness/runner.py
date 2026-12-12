@@ -10,9 +10,11 @@ Numerical contract (see ``run_inference``):
   it selects or ``where``-masks real positions.
 * Masks and lengths always come from the tokenizer's ``attention_mask``, never from
   ``token == pad`` comparisons, so a real input token equal to the pad id (e.g. EOS
-  when ``pad == eos``) is never treated as padding. For decoder classifiers that pool
-  at the "rightmost non-pad token" the runner corrects the rows where that rule would
-  skip real trailing pad-id tokens (see ``_seq_cls_logits``).
+  when ``pad == eos``) is never treated as padding. Classifier logits are the model's
+  own: decoder classifiers (GPT-2, Llama) pool at the rightmost token ``!= pad_token_id``,
+  exactly as in training and in Hugging Face inference. That rule is batch-invariant under
+  right padding; with ``pad == eos`` an input ending in EOS is classified at the last
+  non-EOS token, which matches how such checkpoints are trained and evaluated.
 * Sequence lengths are bounded by the model's maximum positions: ``max_length`` is
   clamped to it (with a warning when that truncates an input), and a generation pass
   that could exceed it is refused before anything is written.
@@ -488,58 +490,6 @@ def _position_limits(
     return eff, full_lens, warnings
 
 
-@contextlib.contextmanager
-def _score_head_hook(model: torch.nn.Module, enabled: bool) -> Iterator[dict[str, torch.Tensor]]:
-    """Capture the per-position output of a decoder classifier's ``score`` head, if any."""
-    captured: dict[str, torch.Tensor] = {}
-    head = getattr(model, "score", None) if enabled else None
-    if not isinstance(head, torch.nn.Module):
-        yield captured
-        return
-
-    def hook(_m: torch.nn.Module, _i: Any, out: Any) -> None:
-        if isinstance(out, torch.Tensor) and out.dim() == 3:
-            captured["score"] = out
-
-    handle = head.register_forward_hook(hook)
-    try:
-        yield captured
-    finally:
-        handle.remove()
-
-
-def _seq_cls_logits(
-    out_logits: torch.Tensor,
-    head_out: torch.Tensor | None,
-    input_ids: torch.Tensor,
-    lengths: torch.Tensor,
-    pad_id: int | None,
-) -> torch.Tensor:
-    """Per-input classifier logits ``[B, C]``, robust to real tokens equal to the pad id.
-
-    Decoder classifiers (GPT-2, Llama, ...) pool at the rightmost token ``!= pad_token_id``.
-    With ``pad == eos`` an input ending in EOS would be pooled at the wrong position.
-    For exactly those rows (last real token, per the attention mask, equals ``pad_id``)
-    and only if the model's logits are verified to be the head output at the
-    rightmost-non-pad position, the head output at the true last real token is used.
-    All other rows use the model's logits unchanged.
-    """
-    if head_out is None or pad_id is None or head_out.shape[:2] != input_ids.shape:
-        return out_logits
-    rows = list(range(input_ids.shape[0]))
-    fixed = out_logits.clone()
-    positions = torch.arange(input_ids.shape[1], device=input_ids.device)
-    for j in rows:
-        last = int(lengths[j]) - 1
-        if int(input_ids[j, last]) != pad_id:
-            continue
-        non_pad = (input_ids[j] != pad_id).to(torch.int64)
-        hf_pos = int((positions * non_pad).argmax())
-        if torch.equal(out_logits[j], head_out[j, hf_pos].to(out_logits.dtype)):
-            fixed[j] = head_out[j, last].to(out_logits.dtype)
-    return fixed
-
-
 def run_inference(
     config: RunConfig,
     loaded: LoadedModel,
@@ -611,7 +561,6 @@ def run_inference(
 
     rows: list[dict[str, Any]] = [{} for _ in range(n)]
     bs = config.batch_size
-    pad_id = getattr(getattr(model, "config", None), "pad_token_id", None)
 
     forward_kwargs: dict[str, Any] = {"return_dict": True}
     if hs_index:
@@ -624,7 +573,6 @@ def run_inference(
         with (
             _padding_side(tokenizer, "right"),
             _module_hooks(model, modules) as captured,
-            _score_head_hook(model, task == "seq_cls") as head,
             torch.inference_mode(),
         ):
             for start in range(0, n, bs):
@@ -639,7 +587,6 @@ def run_inference(
                             f"input {ids[start + j]!r} (index {start + j}) tokenizes to zero tokens"
                         )
                 captured.clear()
-                head.clear()
                 out = model(input_ids=input_ids, attention_mask=attn, **forward_kwargs)
 
                 # -- activations
@@ -695,9 +642,7 @@ def run_inference(
 
                 # -- outputs
                 if task == "seq_cls":
-                    cls_logits = _seq_cls_logits(
-                        out.logits, head.get("score"), input_ids, lengths, pad_id
-                    )
+                    cls_logits = out.logits
                 for j in range(input_ids.shape[0]):
                     i = start + j
                     length = int(lengths[j])

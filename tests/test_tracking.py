@@ -448,14 +448,17 @@ def test_local_missing_identity_and_generation_are_none(tmp_path):
 
 
 def test_local_log_failure_entry(tmp_path):
-    from behavior_engine.core import canonical_hash
+    from behavior_engine.core import ModelSpec, ProbeSetRef, RunConfig
 
     t = LocalJsonlTracker(tmp_path / "sub" / "t.jsonl")
-    cfg = {"seed": 3, "model": {"name_or_path": "x"}}
-    t.log_failure(cfg, "model not found")
-    (e,) = t.list_runs()
+    cfg = RunConfig(ModelSpec("x", device="cuda"), ProbeSetRef("p", "1"), seed=3, tags=("a",))
+    t.log_failure(cfg.to_dict(), "model not found")
+    t.log_failure({"seed": 3, "model": {"name_or_path": "x"}}, "incomplete config")
+    e, e2 = t.list_runs()
     assert e["run_id"] is None and e["status"] == "failed_before_run"
-    assert e["error"] == "model not found" and e["config_hash"] == canonical_hash(cfg)
+    # Same hash as real runs of this config (tags and device excluded).
+    assert e["error"] == "model not found" and e["config_hash"] == cfg.config_hash()
+    assert e2["config_hash"] is None
     assert datetime.fromisoformat(e["logged_at"]).utcoffset().total_seconds() == 0
     assert t.find("run-1") == []
 
@@ -490,8 +493,11 @@ def test_mlflow_logs_identity_generation_and_failure(fake_mlflow):
     assert tags["error"] == "oops" and json.loads(tags["warnings"]) == ["w1"]
 
     fake_mlflow.calls.clear()
-    tracker.log_failure({"seed": 1}, "early failure")
+    from behavior_engine.core import ModelSpec, ProbeSetRef, RunConfig
+
+    cfg = RunConfig(ModelSpec("x"), ProbeSetRef("p", "1"), seed=1)
+    tracker.log_failure(cfg.to_dict(), "early failure")
     by_name = {name: payload for name, payload in fake_mlflow.calls}
     assert by_name["set_tags"]["status"] == "failed_before_run"
     assert by_name["set_tags"]["error"] == "early failure"
-    assert by_name["log_params"]["config_hash"]
+    assert by_name["log_params"]["config_hash"] == cfg.config_hash()

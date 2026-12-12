@@ -39,8 +39,13 @@ def _check(name: str, value: Any, kind: type | tuple[type, ...], *, optional: bo
     if isinstance(value, bool) and bool not in kinds:
         raise ConfigError(f"{name} must be {_kind_name(kinds)}, got bool {value!r}")
     if not isinstance(value, kinds):
+        hint = (
+            ' (quote it in YAML, e.g. "1")'
+            if str in kinds and isinstance(value, (int, float))
+            else ""
+        )
         raise ConfigError(
-            f"{name} must be {_kind_name(kinds)}, got {type(value).__name__} {value!r}"
+            f"{name} must be {_kind_name(kinds)}, got {type(value).__name__} {value!r}{hint}"
         )
 
 
@@ -247,8 +252,19 @@ class RunConfig:
         if unknown:
             raise ConfigError(f"unknown RunConfig keys: {sorted(unknown)}")
         try:
-            model = ModelSpec(**d.pop("model"))
-            probe = ProbeSetRef(**d.pop("probe_set"))
+            model_d = dict(d.pop("model"))
+            probe_d = dict(d.pop("probe_set"))
+        except KeyError as e:
+            raise ConfigError(f"missing required key: {e.args[0]}") from None
+        except (TypeError, ValueError):
+            raise ConfigError("model and probe_set must be mappings") from None
+        # YAML reads `version: 1` or an all-digit short SHA as int; they are identifiers.
+        for sub, key in ((probe_d, "version"), (model_d, "revision")):
+            if isinstance(sub.get(key), int) and not isinstance(sub.get(key), bool):
+                sub[key] = str(sub[key])
+        try:
+            model = ModelSpec(**model_d)
+            probe = ProbeSetRef(**probe_d)
         except KeyError as e:
             raise ConfigError(f"missing required key: {e.args[0]}") from None
         except TypeError as e:
@@ -256,9 +272,13 @@ class RunConfig:
         cap = dict(d.pop("capture", {}) or {})
         for key in ("layers", "pools"):
             if key in cap:
+                if not isinstance(cap[key], (list, tuple)):
+                    raise ConfigError(f"capture.{key} must be a list, got {cap[key]!r}")
                 cap[key] = tuple(cap[key])
         gen = d.pop("generation", {}) or {}
         if "tags" in d:
+            if not isinstance(d["tags"], (list, tuple)):
+                raise ConfigError(f"tags must be a list, got {d['tags']!r}")
             d["tags"] = tuple(d["tags"])
         try:
             cfg = cls(

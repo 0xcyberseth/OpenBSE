@@ -72,10 +72,11 @@ def _generation_fields(manifest: RunManifest) -> dict[str, Any]:
 
 def _failure_record(config_dict: dict, error: str) -> dict[str, Any]:
     """Entry for a failure that happened before any run (and manifest) existed."""
-    from ..core import canonical_hash
+    from ..core import RunConfig
 
+    # Same hash as RunConfig.config_hash() so failures can be matched to real runs.
     try:
-        config_hash: str | None = canonical_hash(config_dict)
+        config_hash: str | None = RunConfig.from_dict(config_dict).config_hash()
     except Exception:
         config_hash = None
     return {

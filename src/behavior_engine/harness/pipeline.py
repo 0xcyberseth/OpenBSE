@@ -71,7 +71,19 @@ def _git_sha() -> str:
     from pathlib import Path
 
     here = Path(__file__).resolve().parent
+    package_dir = here.parent  # .../src/behavior_engine
     try:
+        top = subprocess.run(
+            ["git", "-C", str(here), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        # Only trust git if this package *is* the repository's own source tree; a
+        # non-editable install inside some other repo must not report that repo's SHA.
+        if (Path(top.stdout.strip()) / "src" / "behavior_engine").resolve() != package_dir:
+            return ""
         out = subprocess.run(
             ["git", "-C", str(here), "rev-parse", "HEAD"],
             capture_output=True,

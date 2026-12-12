@@ -93,6 +93,24 @@ class TestRunConfig:
         assert a.config_hash() == b.config_hash()
         assert isinstance(a.generation.temperature, float)
 
+    def test_from_dict_yaml_scalars(self):
+        d = _cfg().to_dict()
+        d["probe_set"]["version"] = 2
+        d["model"]["revision"] = 1234567
+        cfg = RunConfig.from_dict(d)
+        assert cfg.probe_set.version == "2" and cfg.model.revision == "1234567"
+        for key, val in (("tags", "foo"),):
+            bad = _cfg().to_dict()
+            bad[key] = val
+            with pytest.raises(ConfigError):
+                RunConfig.from_dict(bad)
+        bad = _cfg().to_dict()
+        bad["capture"]["layers"] = 6
+        with pytest.raises(ConfigError):
+            RunConfig.from_dict(bad)
+        with pytest.raises(ConfigError, match="quote"):
+            _cfg(model=ModelSpec("m", revision=5)).validate()
+
     def test_from_dict_string_bool_rejected(self):
         d = _cfg().to_dict()
         d["generation"]["do_sample"] = "false"
@@ -177,6 +195,18 @@ class TestProbeSet:
         args = dict(id="a", text="t", label=None, metadata={}) | kw
         with pytest.raises(ValueError):
             ProbeItem(**args)
+
+    def test_items_picklable_and_copyable(self):
+        import copy
+        import dataclasses
+        import pickle
+
+        ps = ProbeSet("s", "1", (ProbeItem("x", "t", 1, {"a": {"b": [1, 2]}}),))
+        for clone in (pickle.loads(pickle.dumps(ps)), copy.deepcopy(ps)):
+            assert clone == ps and clone.content_hash == ps.content_hash
+            with pytest.raises(TypeError):
+                clone.items[0].metadata["a"] = 1  # type: ignore[index]
+        assert dataclasses.asdict(ps.items[0])["metadata"]["a"]["b"] == (1, 2)
 
     def test_kind_validated(self):
         with pytest.raises(ValueError):

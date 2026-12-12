@@ -1134,35 +1134,11 @@ def test_padless_seq_cls_batched_matches_unbatched(padless, arch):
     w1, _ = run(lm, make_config(lm, batch_size=1), probes=probes)
     w4, _ = run(lm, make_config(lm, batch_size=4), probes=probes)
     pd.testing.assert_frame_equal(w1.outputs, w4.outputs, check_exact=False, atol=1e-5)
-    base = lm.model.base_model
-    eos = lm.tokenizer.eos_token_id
-    n_differs_from_hf = 0
+    # Classifier logits are exactly the model's own (HF pools at the rightmost non-pad
+    # token, which is batch-invariant under right padding), including inputs that end
+    # in a real EOS token equal to the pad id.
     for i, text in enumerate(texts):
         enc = lm.tokenizer([text], return_tensors="pt")
         with torch.no_grad():
-            hidden = base(**enc).last_hidden_state[0]
-            want = torch.log_softmax(lm.model.score(hidden[-1]).float(), -1)  # true last token
             hf = torch.log_softmax(lm.model(**enc).logits[0].float(), -1)
-        np.testing.assert_allclose(w4.outputs.iloc[i]["class_logprobs"], want.numpy(), atol=1e-5)
-        if enc["input_ids"][0, -1] == eos:
-            # HF pools at the rightmost non-pad token, i.e. skips the real trailing EOS
-            n_differs_from_hf += not torch.allclose(hf, want, atol=1e-5)
-        else:
-            torch.testing.assert_close(hf, want, atol=1e-5, rtol=0)
-    assert n_differs_from_hf >= 1
-
-
-def test_seq_cls_logits_fix_only_when_model_uses_rightmost_non_pad():
-    from behavior_engine.harness.runner import _seq_cls_logits
-
-    head = torch.arange(2 * 4 * 3, dtype=torch.float32).reshape(2, 4, 3)
-    ids = torch.tensor([[2, 5, 3, 3], [2, 5, 6, 3]])  # pad=3; row0 ends in real 3 (len 3)
-    lengths = torch.tensor([3, 3])
-    hf = torch.stack([head[0, 1], head[1, 2]])  # rightmost non-pad positions
-    got = _seq_cls_logits(hf, head, ids, lengths, 3)
-    torch.testing.assert_close(got[0], head[0, 2])  # corrected to the true last token
-    torch.testing.assert_close(got[1], hf[1])  # untouched
-    other = torch.stack([head[0, 0], head[1, 0]])  # model pools elsewhere: leave as is
-    torch.testing.assert_close(_seq_cls_logits(other, head, ids, lengths, 3), other)
-    assert _seq_cls_logits(hf, None, ids, lengths, 3) is hf
-    assert _seq_cls_logits(hf, head, ids, lengths, None) is hf
+        np.testing.assert_allclose(w4.outputs.iloc[i]["class_logprobs"], hf.numpy(), atol=1e-5)

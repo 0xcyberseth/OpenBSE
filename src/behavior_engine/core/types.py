@@ -6,7 +6,6 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import MappingProxyType
 from typing import Any
 
 import pandas as pd
@@ -29,7 +28,7 @@ class ProbeItem:
     and for paired sets ``pair_id`` and ``variant``.
 
     Items are deeply immutable: ``metadata`` is copied and frozen (mappings become
-    read-only, lists become tuples), so ``ProbeSet.content_hash`` cannot drift.
+    read-only ``FrozenDict``, lists become tuples), so ``ProbeSet.content_hash`` cannot drift.
     Note that labels ``1`` and ``"1"`` are different items (and hash differently).
     """
 
@@ -66,9 +65,43 @@ class ProbeItem:
         }
 
 
+class FrozenDict(Mapping):
+    """Read-only, hashable-by-content-free, picklable mapping used for frozen metadata.
+
+    Unlike ``types.MappingProxyType`` it survives ``pickle``, ``copy.deepcopy`` and
+    ``dataclasses.asdict`` (needed for multiprocessing and data loaders).
+    """
+
+    __slots__ = ("_d",)
+
+    def __init__(self, data: Mapping[str, Any] | None = None) -> None:
+        object.__setattr__(self, "_d", dict(data or {}))
+
+    def __getitem__(self, key: str) -> Any:
+        return self._d[key]
+
+    def __iter__(self):
+        return iter(self._d)
+
+    def __len__(self) -> int:
+        return len(self._d)
+
+    def __repr__(self) -> str:
+        return f"FrozenDict({self._d!r})"
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise TypeError("FrozenDict is immutable")
+
+    def __reduce__(self):
+        return (FrozenDict, (self._d,))
+
+    def __deepcopy__(self, memo: dict) -> FrozenDict:
+        return self  # immutable all the way down
+
+
 def _freeze(obj: Any) -> Any:
     if isinstance(obj, Mapping):
-        return MappingProxyType({k: _freeze(v) for k, v in obj.items()})
+        return FrozenDict({k: _freeze(v) for k, v in obj.items()})
     if isinstance(obj, (list, tuple)):
         return tuple(_freeze(v) for v in obj)
     return obj
