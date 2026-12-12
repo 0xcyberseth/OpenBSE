@@ -66,7 +66,7 @@ class ProbeItem:
 
 
 class FrozenDict(Mapping):
-    """Read-only, hashable-by-content-free, picklable mapping used for frozen metadata.
+    """Read-only, picklable mapping used for frozen metadata.
 
     Unlike ``types.MappingProxyType`` it survives ``pickle``, ``copy.deepcopy`` and
     ``dataclasses.asdict`` (needed for multiprocessing and data loaders).
@@ -90,6 +90,9 @@ class FrozenDict(Mapping):
         return f"FrozenDict({self._d!r})"
 
     def __setattr__(self, name: str, value: Any) -> None:
+        raise TypeError("FrozenDict is immutable")
+
+    def __delattr__(self, name: str) -> None:
         raise TypeError("FrozenDict is immutable")
 
     def __reduce__(self):

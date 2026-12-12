@@ -94,11 +94,11 @@ class TestRunConfig:
         assert isinstance(a.generation.temperature, float)
 
     def test_from_dict_yaml_scalars(self):
-        d = _cfg().to_dict()
-        d["probe_set"]["version"] = 2
-        d["model"]["revision"] = 1234567
-        cfg = RunConfig.from_dict(d)
-        assert cfg.probe_set.version == "2" and cfg.model.revision == "1234567"
+        for sub, key, val in (("probe_set", "version", 2), ("model", "revision", 1234567)):
+            d = _cfg().to_dict()
+            d[sub][key] = val
+            with pytest.raises(ConfigError, match="quote"):
+                RunConfig.from_dict(d)
         for key, val in (("tags", "foo"),):
             bad = _cfg().to_dict()
             bad[key] = val
@@ -207,6 +207,8 @@ class TestProbeSet:
             with pytest.raises(TypeError):
                 clone.items[0].metadata["a"] = 1  # type: ignore[index]
         assert dataclasses.asdict(ps.items[0])["metadata"]["a"]["b"] == (1, 2)
+        with pytest.raises(TypeError):
+            del ps.items[0].metadata._d  # type: ignore[attr-defined]
 
     def test_kind_validated(self):
         with pytest.raises(ValueError):

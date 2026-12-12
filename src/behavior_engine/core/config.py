@@ -258,10 +258,8 @@ class RunConfig:
             raise ConfigError(f"missing required key: {e.args[0]}") from None
         except (TypeError, ValueError):
             raise ConfigError("model and probe_set must be mappings") from None
-        # YAML reads `version: 1` or an all-digit short SHA as int; they are identifiers.
-        for sub, key in ((probe_d, "version"), (model_d, "revision")):
-            if isinstance(sub.get(key), int) and not isinstance(sub.get(key), bool):
-                sub[key] = str(sub[key])
+        # Ints for version/revision are rejected by validate() with a "quote it" hint rather
+        # than converted: YAML has already mangled values like 0123 (octal) or 01 by then.
         try:
             model = ModelSpec(**model_d)
             probe = ProbeSetRef(**probe_d)
