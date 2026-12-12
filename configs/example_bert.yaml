@@ -1,0 +1,26 @@
+# Example run config for BERT sequence classification. Example only.
+# NOTE: bert-base-uncased ships without a trained classifier head; fine-tune one
+# (and point name_or_path at the fine-tuned directory) before drawing conclusions
+# from the logits. Activations of the encoder layers are meaningful regardless.
+model:
+  name_or_path: bert-base-uncased
+  revision: null  # TODO: pin a commit hash from the Hugging Face hub for reproducibility
+  task: seq_cls
+  dtype: float32
+  device: cpu
+probe_set:
+  name: tiny-reference
+  version: "1"
+capture:
+  layers: [6, -1]
+  pools: [mean, first]
+  per_token_inputs: 16
+  store_dtype: float16
+batch_size: 16
+max_length: 256
+seed: 0
+tags: [example]
+engine:
+  store: ../store
+  probes: ../probes
+  tracker: local

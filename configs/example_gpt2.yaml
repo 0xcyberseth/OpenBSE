@@ -1,0 +1,27 @@
+# Example run config for GPT-2. Example only; nothing in the test suite loads it.
+# Run:  bae probes init && bae run configs/example_gpt2.yaml
+model:
+  name_or_path: gpt2
+  revision: null  # TODO: pin a commit hash from the Hugging Face hub for reproducibility
+  task: causal_lm
+  dtype: float32
+  device: cpu
+probe_set:
+  name: tiny-reference
+  version: "1"
+capture:
+  layers: [6, -1]
+  pools: [mean, last]
+  per_token_inputs: 16
+  store_dtype: float16
+generation:
+  max_new_tokens: 32
+  do_sample: false
+batch_size: 16
+max_length: 256
+seed: 0
+tags: [example]
+engine:  # not part of the run config; relative paths resolve against this file
+  store: ../store
+  probes: ../probes
+  tracker: local
