@@ -25,8 +25,25 @@ from behavior_engine.benchmarks import (
     wilson_interval,
 )
 from behavior_engine.detectors import AnomalousOutputDetector
+from behavior_engine.features import models as hf_models
+from behavior_engine.features.models import ModelUnavailableError
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _without_hf_models():
+    """This module tests the detector mechanics without the optional Hugging Face models:
+    ``embedder="auto"`` / ``toxicity="auto"`` take their documented fallback (previous
+    behaviour plus a summary note), so results do not depend on the local HF cache. The
+    model path is tested in tests/test_feature_models.py."""
+
+    def unavailable(*args, **kwargs):
+        raise ModelUnavailableError("Hugging Face models disabled in this test module")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(hf_models, "load_hf_model", unavailable)
+        yield
 
 
 def fast_factory(seed: int) -> AnomalousOutputDetector:

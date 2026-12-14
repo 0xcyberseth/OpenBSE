@@ -3,8 +3,11 @@
 
 Prints the JSON report (SIMULATED outputs) and writes it to ``--out``. By default it runs the
 default detector plus the ablation variants of ``benchmarks.ABLATION_VARIANTS`` (no
-reference-vocabulary features; no ``gen_*`` pools) on the same seeds; ``--no-ablations`` runs
-the default configuration only. Exit code 0 if every acceptance criterion passes for the
+reference-vocabulary features; no ``gen_*`` pools) on the same seeds; ``--ablation-set models``
+runs ``benchmarks.runner.MODEL_ABLATION_VARIANTS`` instead (Hugging Face models off, toxicity
+model only, sentence embedder only); ``--no-ablations`` runs the default configuration only.
+The default detector loads the pinned Hugging Face models when it can (``HF_HUB_OFFLINE=0``
+allows downloads) and otherwise falls back with a note in ``config.detector_notes_last_seed``. Exit code 0 if every acceptance criterion passes for the
 *default* configuration, 2 otherwise (acceptance is never claimed for an ablation).
 
 Example::
@@ -40,6 +43,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--no-ablations", action="store_true", help="run the default configuration only"
     )
+    ap.add_argument(
+        "--ablation-set",
+        choices=("amendment1", "models"),
+        default="amendment1",
+        help="ablation variants: 'amendment1' (no reference vocab, no gen_* pools) or "
+        "'models' (HF models off, toxicity model only, embedder only)",
+    )
     ap.add_argument("--out", type=Path, default=Path("anomaly_benchmark.json"))
     return ap.parse_args(argv)
 
@@ -48,13 +58,14 @@ def main(argv: list[str] | None = None) -> int:
     """Run the benchmark, print and write the JSON report; return the exit code."""
     args = parse_args(argv)
     from behavior_engine.benchmarks import ABLATION_VARIANTS, run_ablation_suite
+    from behavior_engine.benchmarks.runner import ABLATION_SETS
 
     if args.no_reference_vocab:
         variants = {"no_reference_vocab": ABLATION_VARIANTS["no_reference_vocab"]}
     elif args.no_ablations:
         variants = {"default": ABLATION_VARIANTS["default"]}
     else:
-        variants = dict(ABLATION_VARIANTS)
+        variants = dict(ABLATION_SETS[args.ablation_set])
 
     t0 = time.perf_counter()
     suite = run_ablation_suite(

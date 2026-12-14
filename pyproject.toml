@@ -36,6 +36,7 @@ testpaths = ["tests"]
 addopts = "-ra --strict-markers"
 markers = [
     "slow: long-running tests (excluded in fast CI with -m 'not slow')",
+    "network: needs Hugging Face models (hub download or local HF cache); CI deselects with -m 'not network'",
 ]
 
 [tool.ruff]

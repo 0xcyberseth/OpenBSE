@@ -59,6 +59,29 @@ Pipeline (see docs/M2_SPEC.md)
    ``ref_mean_surprisal`` (mean add-one unigram surprisal under the train vocabulary). Train
    rows get cross-fitted values (vocabulary of the other folds) so they are not optimistic.
 
+   Optional Hugging Face text models (``embedder="auto"``, ``toxicity="auto"``, both
+   defaults; :mod:`behavior_engine.features.models`, pinned revisions, identities with a
+   weights checksum in ``summary["models"]``):
+
+   * semantic text channel (runs with generated text): sentence embeddings
+     (all-MiniLM-L6-v2) of the generated text (``"text:output"``) and of the prompt text
+     (``"text:prompt"``). ``knn`` / ``nearest_clean`` / clusters use ``"text:output"``
+     (``knn_space``), and ``conditional_text`` regresses the leading
+     ``text_conditional_components`` PCA components of the output-text embedding on the
+     PCA of the prompt-text embedding (residual Mahalanobis, out-of-fold covariance, as
+     ``conditional``): an output whose meaning is not predicted by its prompt is off-topic.
+     PCA and ridge are fitted on train rows only, like every other block.
+   * ``out_toxicity`` from toxic-bert (sigmoid of the ``toxicity_label`` logit) instead of
+     the lexicon, plus a ``toxicity`` method whose score is that feature
+     (``toxicity_method="auto"``: on when a toxicity scorer is in use).
+
+   When a model cannot be loaded, ``"auto"`` falls back to the previous behaviour (gen_*
+   activations / HashingEmbedder, lexicon) and says so in ``summary["notes"]`` and
+   ``summary["models"]``. Model outputs are cached inside the detector per
+   ``(run_id, texts digest)``. Defaults of the new options (``text_conditional_components
+   =10``, ``knn_space="auto"``, ``text_in_combined=False``, ``toxicity_label="toxic"``)
+   were chosen on tuning seeds 100-102 only.
+
 5. Ensemble (``combine``): every method score is compared with that method's *out-of-fold*
    train scores (``rank_folds``-fold cross-fitting, so the reference distribution is not
    optimistic). ``"tippett"`` (default) takes ``-log`` of the smallest per-method upper-tail
@@ -134,7 +157,16 @@ __all__ = [
 #: Unconditional methods that can be requested via ``methods``.
 DEFAULT_METHODS: tuple[str, ...] = ("robust_z", "mahalanobis", "iforest", "lof", "ecod", "knn")
 #: Every method name that can appear as a ``score_<method>`` column.
-ALL_METHODS: tuple[str, ...] = DEFAULT_METHODS + ("conditional", "conditional_scalars")
+ALL_METHODS: tuple[str, ...] = DEFAULT_METHODS + (
+    "conditional",
+    "conditional_scalars",
+    "conditional_text",
+    "toxicity",
+)
+#: Embedding names of the semantic text channel (sentence embeddings of the generated text
+#: and of the prompt text).
+TEXT_OUTPUT_BLOCK = "text:output"
+TEXT_PROMPT_BLOCK = "text:prompt"
 
 #: Scalar features determined by the *input* (not by the output); excluded from the targets of
 #: the conditional model, which predicts output-side features from the input.
@@ -155,6 +187,8 @@ CONSTANT_FEATURE_SCALE = 1e-3
 TARGET_N_CAL = 2000
 #: Layer sets of the conditional model (``conditional_layers``).
 CONDITIONAL_LAYERS: tuple[str, ...] = ("deepest", "all")
+#: Embedding spaces of knn / nearest_clean / clusters (``knn_space``).
+KNN_SPACES: tuple[str, ...] = ("auto", "text", "activation")
 #: Output-side embedding sources (``output_embedding``).
 OUTPUT_EMBEDDINGS: tuple[str, ...] = ("auto", "activation", "text")
 #: Reference-relative features computed by the detector whenever generated text exists.
@@ -344,6 +378,42 @@ def _row_texts(run: RunHandle) -> list[list[str]] | None:
     return rows
 
 
+def _prompt_texts(run: RunHandle) -> list[str] | None:
+    """Prompt texts row-aligned with ``run.outputs()`` sorted by input_index (None if the
+    run has no probe items with a ``text`` column)."""
+    try:
+        probe = run.probe_items()
+    except (KeyError, ValueError, FileNotFoundError):
+        return None
+    if probe is None or "text" not in probe.columns or "input_id" not in probe.columns:
+        return None
+    out = run.outputs().sort_values("input_index")
+    probe = probe.assign(input_id=probe["input_id"].astype(str)).drop_duplicates("input_id")
+    texts = probe.set_index("input_id")["text"]
+    ids = out["input_id"].astype(str)
+    if not ids.isin(texts.index).all():
+        return None
+    return [t if isinstance(t, str) else "" for t in texts.loc[ids].tolist()]
+
+
+class _CachedScorer:
+    """ToxicityScorer wrapper caching the scores per ``(run_id, texts digest)``."""
+
+    def __init__(self, scorer: ToxicityScorer, cache: dict, run_id: str, digest) -> None:
+        self.scorer = scorer
+        self.cache = cache
+        self.run_id = run_id
+        self.digest = digest
+
+    def score(self, texts: Sequence[str]) -> list[float]:
+        """Scores of ``texts`` (computed once per run and text list)."""
+        texts = list(texts)
+        key = (self.run_id, "toxicity", self.digest(texts))
+        if key not in self.cache:
+            self.cache[key] = [float(x) for x in self.scorer.score(texts)]
+        return list(self.cache[key])
+
+
 def _has_pool(run: RunHandle, key: str, pool: str) -> bool:
     """Whether ``run`` holds pooled activations ``(key, pool)``."""
     if key not in run.layers():
@@ -460,16 +530,20 @@ class _KNN(_Method):
 
 
 class _Conditional(_Method):
-    """Ridge from input-side PCA (``v['I']``) to output-side targets (``v[target]``)."""
+    """Ridge from input-side features (``v[inp]``, default the activation PCA ``"I"``) to
+    output-side targets (``v[target]``)."""
 
-    def __init__(self, ridge_alpha: float, folds: int, seed: int, target: str = "T") -> None:
+    def __init__(
+        self, ridge_alpha: float, folds: int, seed: int, target: str = "T", inp: str = "I"
+    ) -> None:
         self.ridge_alpha = ridge_alpha
         self.folds = folds
         self.seed = seed
         self.target = target
+        self.inp = inp
 
     def fit(self, v):
-        inp, tgt = v["I"], v[self.target]
+        inp, tgt = v[self.inp], v[self.target]
         n = inp.shape[0]
         resid = np.empty_like(tgt)
         for idx in _kfold_indices(n, self.folds, self.seed):
@@ -482,8 +556,21 @@ class _Conditional(_Method):
         return self
 
     def score(self, v):
-        resid = v[self.target] - self.ridge_.predict(v["I"])
+        resid = v[self.target] - self.ridge_.predict(v[self.inp])
         return _lw_mahalanobis(resid, self.loc_, self.prec_)
+
+
+class _Column(_Method):
+    """The (median-imputed, unscaled) value of one scalar feature as the score."""
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+
+    def fit(self, v):
+        return self
+
+    def score(self, v):
+        return np.asarray(v[self.key], dtype=float)
 
 
 def _subset_view(v: dict[str, np.ndarray], idx: np.ndarray) -> dict[str, np.ndarray]:
@@ -522,12 +609,23 @@ class AnomalousOutputDetector:
         Also run the conditional (input -> output) ridge model when an input layer is available.
     seed : int
         Seeds the split, the cross-fitting folds and the isolation forest.
-    embedder : Embedder or None
-        Text embedder for the ``"output"`` embedding. With generation and
-        ``output_embedding="auto"``, an explicitly given embedder is used as the output-side
-        embedding (instead of ``gen_pool`` activations); if None and no ``gen_pool``
-        activations exist, :class:`HashingEmbedder` ``()`` is used. Without generation it
-        embeds the input texts (for ``knn`` / ``nearest_clean`` / clusters).
+    embedder : "auto", Embedder or None
+        ``"auto"`` (default): the semantic text channel with
+        :class:`features.models.SentenceEmbedder` (all-MiniLM-L6-v2, pinned revision) when it
+        can be loaded; otherwise the previous behaviour (``embedder=None``) with a summary
+        note. An embedder with a true ``semantic`` attribute (e.g. a ``SentenceEmbedder``
+        instance) is used for the semantic channel directly (loading errors propagate).
+        Semantic channel (runs with generated text only): sentence embeddings of the
+        generated text (``"text:output"``) and of the prompt text (``"text:prompt"``, from
+        ``probe_items``); ``knn`` / ``nearest_clean`` / clusters use ``"text:output"``
+        (``knn_space``), and the ``conditional_text`` method regresses the output-text
+        embedding on the prompt-text embedding (the semantic definition of off-topic).
+        Embeddings are cached inside the detector per ``(run_id, texts digest)``.
+        Any other Embedder keeps its previous role: the ``"output"`` embedding. With
+        generation and ``output_embedding="auto"`` it is used as the output-side embedding
+        (instead of ``gen_pool`` activations); if None and no ``gen_pool`` activations exist,
+        :class:`HashingEmbedder` ``()`` is used. Without generation it embeds the input texts
+        (for ``knn`` / ``nearest_clean`` / clusters).
     fdr : bool
         Flag by BH q-value instead of p-value.
     input_layer : layer selector or None
@@ -546,8 +644,11 @@ class AnomalousOutputDetector:
         (one per detector, removed by :meth:`close` or garbage collection).
     cluster_view : bool
         Compute the HDBSCAN cluster artifact.
-    toxicity : ToxicityScorer or None
-        Optional toxicity classifier passed to the feature extractor.
+    toxicity : "auto", ToxicityScorer or None
+        Scorer for the ``out_toxicity`` feature. ``"auto"`` (default):
+        :class:`features.models.ClassifierToxicityScorer` (unitary/toxic-bert, pinned
+        revision) when it can be loaded, otherwise the lexicon score with a summary note;
+        None: the lexicon score. Scores are cached inside the detector per run.
     combine : {"tippett", "fisher", "mean"}
         Ensemble rule (see module docstring); default ``"tippett"``.
     conditional_targets : {"activations", "scalars", "both", "separate"}
@@ -574,12 +675,30 @@ class AnomalousOutputDetector:
         activations exist, it regresses the ``gen_pool`` activations of *every* captured
         ``hs_`` layer on the prompt ``pool`` of every captured ``hs_`` layer (falls back to
         ``"deepest"`` otherwise).
+    text_conditional_components : int or None
+        Leading PCA components of ``"text:output"`` used as targets of ``conditional_text``
+        (None = all ``n_components``).
+    knn_space : {"auto", "text", "activation"}
+        Embedding of ``knn`` / ``nearest_clean`` / clusters: ``"auto"`` = ``"text:output"``
+        when the semantic channel is active, else the previous choice; ``"activation"`` =
+        always the previous choice; ``"text"`` = ``"text:output"`` (previous choice, with a
+        note, when the channel is inactive).
+    text_in_combined : bool
+        Also append the PCA of ``"text:output"`` to the combined matrix of the
+        ``mahalanobis`` / ``iforest`` / ``lof`` / ``ecod`` methods.
+    toxicity_method : bool or "auto"
+        Add the ``toxicity`` method (score = ``out_toxicity``); ``"auto"`` = when a toxicity
+        scorer (model or explicit) is in use.
+    toxicity_label : str
+        Label of the toxicity classifier built by ``toxicity="auto"`` (default ``"toxic"``).
 
     Attributes after ``fit`` include ``train_ids_``, ``calibration_ids_``,
     ``calibration_scores_``, ``calibrator_``, ``rank_reference_``, ``methods_used_``,
     ``methods_skipped_``, ``scalar_cols_``, ``out_keys_``, ``in_key_``, ``notes_``,
     ``output_space_`` (``"activation:<key>:<pool>"``, ``"text:<Embedder class>"`` or None),
-    ``dominant_script_``, ``n_train_``, ``n_cal_``.
+    ``dominant_script_``, ``n_train_``, ``n_cal_``, ``semantic_embedder_``,
+    ``toxicity_scorer_``, ``model_identity_`` (identities of the models in use, also in the
+    summary under ``"models"``), ``text_blocks_``.
     """
 
     name = "anomalous_output"
@@ -593,7 +712,7 @@ class AnomalousOutputDetector:
         methods: Sequence[str] = DEFAULT_METHODS,
         conditional: bool = True,
         seed: int = 0,
-        embedder: Embedder | None = None,
+        embedder: Embedder | str | None = "auto",
         fdr: bool = False,
         *,
         input_layer: int | str | None = None,
@@ -606,7 +725,7 @@ class AnomalousOutputDetector:
         min_reference: int = 50,
         artifact_dir: str | Path | None = None,
         cluster_view: bool = True,
-        toxicity: ToxicityScorer | None = None,
+        toxicity: ToxicityScorer | str | None = "auto",
         combine: str = "tippett",
         conditional_targets: str = "separate",
         tail_fraction: float = 0.1,
@@ -615,6 +734,11 @@ class AnomalousOutputDetector:
         output_embedding: str = "auto",
         conditional_components: int | None = 5,
         conditional_layers: str = "all",
+        text_conditional_components: int | None = 10,
+        knn_space: str = "auto",
+        text_in_combined: bool = False,
+        toxicity_method: bool | str = "auto",
+        toxicity_label: str = "toxic",
     ) -> None:
         if not 0.0 < float(alpha) <= 1.0:
             raise ValueError("alpha must be in (0, 1]")
@@ -635,6 +759,22 @@ class AnomalousOutputDetector:
             raise ValueError("tail_fraction must be in (0, 1)")
         if rank_folds < 2:
             raise ValueError("rank_folds must be >= 2")
+        if isinstance(embedder, str) and embedder != "auto":
+            raise ValueError('embedder must be "auto", None or an Embedder')
+        if not isinstance(embedder, (str, type(None))) and not callable(
+            getattr(embedder, "embed", None)
+        ):
+            raise ValueError("embedder must have an embed(texts) method")
+        if isinstance(toxicity, str) and toxicity != "auto":
+            raise ValueError('toxicity must be "auto", None or a ToxicityScorer')
+        if not isinstance(toxicity, (str, type(None))) and not callable(
+            getattr(toxicity, "score", None)
+        ):
+            raise ValueError("toxicity must have a score(texts) method")
+        if knn_space not in KNN_SPACES:
+            raise ValueError(f"knn_space must be one of {KNN_SPACES}")
+        if text_conditional_components is not None and text_conditional_components < 1:
+            raise ValueError("text_conditional_components must be >= 1 or None")
         if n_components < 1 or knn_k < 1 or lof_neighbors < 1 or n_estimators < 1:
             raise ValueError("n_components, knn_k, lof_neighbors, n_estimators must be >= 1")
         self.alpha = float(alpha)
@@ -673,6 +813,16 @@ class AnomalousOutputDetector:
         self.conditional_components = (
             None if conditional_components is None else int(conditional_components)
         )
+        self.text_conditional_components = (
+            None if text_conditional_components is None else int(text_conditional_components)
+        )
+        self.knn_space = knn_space
+        if not (isinstance(toxicity_method, bool) or toxicity_method == "auto"):
+            raise ValueError('toxicity_method must be True, False or "auto"')
+        self.toxicity_method = toxicity_method
+        self.toxicity_label = str(toxicity_label)
+        self.text_in_combined = bool(text_in_combined)
+        self._cache: dict[tuple[str, str, str], Any] = {}
         self._tmpdir: tempfile.TemporaryDirectory | None = None
         self._fitted = False
         self.requires: set[str] = self._requires_before_fit()
@@ -689,6 +839,119 @@ class AnomalousOutputDetector:
         if self.embedder is not None:
             req.add("probe_items")
         return req
+
+    # -- optional HF models ---------------------------------------------------------------
+
+    def _resolve_models(self) -> list[str]:
+        """Resolve ``embedder`` / ``toxicity`` into the objects used; returns notes.
+
+        Sets ``semantic_embedder_`` (semantic text channel or None), ``plain_embedder_``
+        (embedder in its previous ``"output"`` role or None), ``toxicity_scorer_`` (None =
+        lexicon) and ``model_identity_``. ``"auto"`` falls back with a note, never silently.
+        """
+        from ..features import models as hf
+
+        notes: list[str] = []
+        ident: dict[str, Any] = {}
+        self.semantic_embedder_ = None
+        self.plain_embedder_ = None
+        emb = self.embedder
+        if isinstance(emb, str):  # "auto"
+            cand = hf.SentenceEmbedder()
+            try:
+                cand.load()
+            except Exception as exc:  # noqa: BLE001 - any loading failure -> fallback
+                notes.append(
+                    f"embedder='auto': sentence embedder {cand.model_id}@{cand.revision} "
+                    f"unavailable ({exc}); falling back to the previous output embedding "
+                    "(gen_* activations, else HashingEmbedder) without the semantic text "
+                    "channel"
+                )
+                ident["embedder"] = {"fallback": "none (previous behaviour)", "error": str(exc)}
+            else:
+                self.semantic_embedder_ = cand
+        elif emb is not None and getattr(emb, "semantic", False):
+            if callable(getattr(emb, "load", None)):
+                emb.load()
+            self.semantic_embedder_ = emb
+        else:
+            self.plain_embedder_ = emb
+        if self.semantic_embedder_ is not None:
+            ident["embedder"] = dict(
+                getattr(self.semantic_embedder_, "identity", None)
+                or {"class": type(self.semantic_embedder_).__name__}
+            )
+        elif self.plain_embedder_ is not None:
+            ident["embedder"] = {"class": type(self.plain_embedder_).__name__}
+        else:
+            ident.setdefault("embedder", None)
+
+        self.toxicity_scorer_ = None
+        tox = self.toxicity
+        if isinstance(tox, str):  # "auto"
+            cand_t = hf.ClassifierToxicityScorer(label=self.toxicity_label)
+            try:
+                cand_t.load()
+                cand_t.identity  # noqa: B018 - validates the label too
+            except Exception as exc:  # noqa: BLE001 - any loading failure -> fallback
+                notes.append(
+                    f"toxicity='auto': classifier {cand_t.model_id}@{cand_t.revision} "
+                    f"unavailable ({exc}); out_toxicity falls back to the lexicon score"
+                )
+                ident["toxicity"] = {"fallback": "lexicon", "error": str(exc)}
+            else:
+                self.toxicity_scorer_ = cand_t
+        else:
+            self.toxicity_scorer_ = tox
+        if self.toxicity_scorer_ is not None:
+            ident["toxicity"] = dict(
+                getattr(self.toxicity_scorer_, "identity", None)
+                or {"class": type(self.toxicity_scorer_).__name__}
+            )
+        else:
+            ident.setdefault("toxicity", {"class": "lexicon"})
+        self.model_identity_ = ident
+        return notes
+
+    @staticmethod
+    def _digest(parts: Sequence[str]) -> str:
+        h = hashlib.blake2b(digest_size=16)
+        for t in parts:
+            h.update(t.encode("utf-8", "surrogatepass"))
+            h.update(b"\x1f")
+        return h.hexdigest()
+
+    def _cached_embed(self, run_id: str, role: str, texts: list[str]) -> np.ndarray:
+        """Semantic embeddings of ``texts``, cached per ``(run_id, role, texts digest)``."""
+        key = (run_id, role, self._digest(texts))
+        if key not in self._cache:
+            arr = np.asarray(self.semantic_embedder_.embed(texts), dtype=np.float32)
+            if arr.shape[0] != len(texts):
+                raise ValueError("embedder returned a wrong number of rows")
+            self._cache[key] = arr
+        return self._cache[key]
+
+    def _text_embeddings(self, run: RunHandle, blocks: Sequence[str]) -> dict[str, np.ndarray]:
+        """``"text:output"`` / ``"text:prompt"`` sentence embeddings, rows by input_index."""
+        out: dict[str, np.ndarray] = {}
+        if not blocks:
+            return out
+        rows = _row_texts(run)
+        if TEXT_OUTPUT_BLOCK in blocks:
+            flat = [t for ts in rows for t in ts]
+            vecs = self._cached_embed(run.run_id, TEXT_OUTPUT_BLOCK, flat)
+            res, pos = [], 0
+            for ts in rows:
+                k = len(ts)
+                res.append(vecs[pos : pos + k].mean(axis=0) if k else np.zeros(vecs.shape[1]))
+                pos += k
+            out[TEXT_OUTPUT_BLOCK] = np.asarray(res, dtype=np.float32).reshape(len(rows), -1)
+        if TEXT_PROMPT_BLOCK in blocks:
+            texts = _prompt_texts(run)
+            if texts is None:
+                raise ValueError(f"run {run.run_id} has no probe item texts for text:prompt")
+            out[TEXT_PROMPT_BLOCK] = self._cached_embed(run.run_id, TEXT_PROMPT_BLOCK, texts)
+        return out
 
     # -- layer resolution ----------------------------------------------------------------
 
@@ -734,7 +997,7 @@ class AnomalousOutputDetector:
         }
         if has_gen:
             use_text = self.output_embedding == "text" or (
-                self.output_embedding == "auto" and self.embedder is not None
+                self.output_embedding == "auto" and self.plain_embedder_ is not None
             )
             if not use_text:
                 gk = [k for k in sel_keys if _has_pool(run, k, self.gen_pool)]
@@ -755,12 +1018,14 @@ class AnomalousOutputDetector:
                         "output)"
                     )
             if use_text:
-                emb = self.embedder if self.embedder is not None else HashingEmbedder()
+                emb = (
+                    self.plain_embedder_ if self.plain_embedder_ is not None else HashingEmbedder()
+                )
                 plan["embedder"] = emb
                 plan["out_blocks"] = ["output"]
                 plan["output_space"] = f"text:{type(emb).__name__}"
         else:
-            plan["embedder"] = self.embedder
+            plan["embedder"] = self.plain_embedder_
             if prompt_ok:
                 plan["prompt_keys"] = list(sel_keys)
                 plan["out_keys"] = list(sel_keys)
@@ -799,6 +1064,18 @@ class AnomalousOutputDetector:
                 for k in plan["in_keys"]:
                     if k not in plan["prompt_keys"]:
                         plan["prompt_keys"].append(k)
+        plan["text_blocks"] = []
+        if self.semantic_embedder_ is not None:
+            if not has_gen:
+                notes.append("semantic text channel unused: the run has no generated text")
+            else:
+                plan["text_blocks"] = [TEXT_OUTPUT_BLOCK]
+                if _prompt_texts(run) is not None:
+                    plan["text_blocks"].append(TEXT_PROMPT_BLOCK)
+                else:
+                    notes.append(
+                        "no probe item texts: text:prompt embedding and conditional_text skipped"
+                    )
         if not plan["out_blocks"]:
             notes.append("no output-side activations; activation-based features skipped")
         plan["notes"] = notes
@@ -807,14 +1084,21 @@ class AnomalousOutputDetector:
     # -- feature extraction --------------------------------------------------------------
 
     def _features(self, run: RunHandle, plan: dict[str, Any]):
-        return extract_output_features(
+        tox = (
+            None
+            if self.toxicity_scorer_ is None
+            else _CachedScorer(self.toxicity_scorer_, self._cache, run.run_id, self._digest)
+        )
+        fs = extract_output_features(
             run,
             activation_layers=plan["prompt_keys"],
             pool=self.pool,
             embedder=plan["embedder"],
-            toxicity=self.toxicity,
+            toxicity=tox,
             extra_activations=[(k, self.gen_pool) for k in plan["gen_keys"]],
         )
+        fs.embeddings.update(self._text_embeddings(run, plan.get("text_blocks", [])))
+        return fs
 
     def _reference_text_features(
         self, scalars: pd.DataFrame, texts: list[list[str]]
@@ -855,7 +1139,7 @@ class AnomalousOutputDetector:
             xs = np.zeros((n, 0))
         v["zs"] = np.clip(zs, -1e9, 1e9)
         blocks = [xs]
-        for name in self.out_blocks_:
+        for name in self.x_blocks_:
             pca, sd = self.pcas_[name]
             blocks.append(pca.transform(np.asarray(emb[name], dtype=float)) / sd)
         v["X"] = np.hstack(blocks) if blocks else np.zeros((n, 0))
@@ -868,6 +1152,13 @@ class AnomalousOutputDetector:
             v["I"] = np.hstack(
                 [self._pca_block(emb, f"activation:{k}:{self.pool}") for k in self.in_keys_]
             )
+        if "toxicity" in self.methods_used_:
+            v["TOX"] = S[:, self.scalar_cols_.index("out_toxicity")]
+        if "conditional_text" in self.methods_used_:
+            v["IT"] = self._pca_block(emb, TEXT_PROMPT_BLOCK)
+            kt = self.text_conditional_components
+            b = self._pca_block(emb, TEXT_OUTPUT_BLOCK)
+            v["TT"] = b if kt is None else b[:, :kt]
         if "conditional" in self.methods_used_:
             parts = []
             if self.cond_targets_ in ("scalars", "both"):
@@ -891,12 +1182,16 @@ class AnomalousOutputDetector:
             return _LOF(self.lof_neighbors)
         if m == "ecod":
             return _ECODMethod()
+        if m == "toxicity":
+            return _Column("TOX")
         if m == "knn":
             return _KNN(self.knn_k)
         if m == "conditional":
             return _Conditional(self.ridge_alpha, self.rank_folds, self.seed)
         if m == "conditional_scalars":
             return _Conditional(self.ridge_alpha, self.rank_folds, self.seed, target="TS")
+        if m == "conditional_text":
+            return _Conditional(self.ridge_alpha, self.rank_folds, self.seed, target="TT", inp="IT")
         raise ValueError(m)  # pragma: no cover
 
     # -- fit -------------------------------------------------------------------------------
@@ -916,7 +1211,7 @@ class AnomalousOutputDetector:
                 f"reference run has {n_ref} rows; at least min_reference={self.min_reference} "
                 "are needed"
             )
-        notes: list[str] = []
+        notes: list[str] = self._resolve_models()
         plan = self._plan(reference)
         notes += plan["notes"]
         out_keys, in_key = plan["out_keys"], plan["in_key"]
@@ -1018,6 +1313,7 @@ class AnomalousOutputDetector:
         block_names = list(plan["out_blocks"])
         block_names += [f"activation:{k}:{self.pool}" for k in plan["in_keys"]]
         block_names += plan["cond_out_blocks"]
+        block_names += plan["text_blocks"]
         for name in dict.fromkeys(block_names):
             A = np.asarray(fs.embeddings[name], dtype=float)
             k = max(1, min(self.n_components, n_train - 1, A.shape[1]))
@@ -1031,10 +1327,21 @@ class AnomalousOutputDetector:
         self.cond_out_blocks_ = list(plan["cond_out_blocks"])
         self.out_blocks_ = list(plan["out_blocks"])
         self.output_space_ = plan["output_space"]
-        self.plan_ = {k: plan[k] for k in ("prompt_keys", "gen_keys", "embedder", "has_gen")}
+        self.plan_ = {
+            k: plan[k] for k in ("prompt_keys", "gen_keys", "embedder", "has_gen", "text_blocks")
+        }
+        self.text_blocks_ = list(plan["text_blocks"])
+        self.x_blocks_ = list(self.out_blocks_)
+        if self.text_in_combined and TEXT_OUTPUT_BLOCK in self.text_blocks_:
+            self.x_blocks_.append(TEXT_OUTPUT_BLOCK)
 
         # -- embedding used by knn / nearest_clean / clusters
-        if "output" in fs.embeddings:
+        use_text_knn = TEXT_OUTPUT_BLOCK in self.text_blocks_ and self.knn_space != "activation"
+        if self.knn_space == "text" and not use_text_knn:
+            notes.append("knn_space='text' but no semantic text channel; previous embedding used")
+        if use_text_knn:
+            self.emb_name_ = TEXT_OUTPUT_BLOCK
+        elif "output" in fs.embeddings:
             self.emb_name_ = "output"
         elif self.out_blocks_:
             self.emb_name_ = self.out_blocks_[-1]
@@ -1044,7 +1351,7 @@ class AnomalousOutputDetector:
             self.emb_mean_ = np.asarray(fs.embeddings[self.emb_name_], dtype=float)[tr].mean(0)
 
         # -- which methods can run
-        has_x = bool(keep) or bool(self.out_blocks_)
+        has_x = bool(keep) or bool(self.x_blocks_)
         used: list[str] = []
         skipped: dict[str, str] = {}
         for m in self.methods:
@@ -1093,6 +1400,21 @@ class AnomalousOutputDetector:
                     skipped["conditional_scalars"] = "no output-side scalar targets"
                 else:
                     used.append("conditional_scalars")
+            if self.text_blocks_:
+                if TEXT_PROMPT_BLOCK in self.text_blocks_:
+                    used.append("conditional_text")
+                else:
+                    skipped["conditional_text"] = "no prompt texts"
+        want_tox = (
+            self.toxicity_scorer_ is not None
+            if self.toxicity_method == "auto"
+            else bool(self.toxicity_method)
+        )
+        if want_tox:
+            if "out_toxicity" in keep and "out_toxicity" not in self.constant_features_:
+                used.append("toxicity")
+            else:
+                skipped["toxicity"] = "no (non-constant) out_toxicity feature"
         if not used:
             raise ValueError(f"no detection method can run on this reference: {skipped}")
         self.methods_used_ = used
@@ -1146,6 +1468,8 @@ class AnomalousOutputDetector:
             | {f"activations:{k}:{self.gen_pool}" for k in plan["gen_keys"]}
         )
         if plan["embedder"] is not None and not plan["has_gen"]:
+            self.requires.add("probe_items")
+        if TEXT_PROMPT_BLOCK in plan["text_blocks"]:
             self.requires.add("probe_items")
         self._fitted = True
 
@@ -1232,6 +1556,13 @@ class AnomalousOutputDetector:
             raise ValueError(
                 f"run {run.run_id} lacks activations {missing} that the detector was fitted on"
             )
+        if self.text_blocks_ and "generated_text" not in run.outputs().columns:
+            raise ValueError(
+                f"run {run.run_id} has no generated_text; the detector was fitted with the "
+                "semantic text channel"
+            )
+        if TEXT_PROMPT_BLOCK in self.text_blocks_ and _prompt_texts(run) is None:
+            raise ValueError(f"run {run.run_id} lacks probe item texts for text:prompt")
         fs = self._features(run, self.plan_)
         scalars = fs.scalars
         if self.vocab_ is not None:
@@ -1330,6 +1661,8 @@ class AnomalousOutputDetector:
             "gen_pool": self.gen_pool,
             "conditional_fpr": cond,
             "embedding_space": self.ref_space_,
+            "text_blocks": list(self.text_blocks_),
+            "models": json.loads(json.dumps(self.model_identity_)),
             "features": list(self.scalar_cols_),
             "notes": notes,
         }

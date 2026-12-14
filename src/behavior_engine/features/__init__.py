@@ -1,6 +1,7 @@
 """Feature extraction from run outputs and activations."""
 
 from .embeddings import Embedder, HashingEmbedder
+from .models import ClassifierToxicityScorer, ModelUnavailableError, SentenceEmbedder
 from .output_features import FeatureSet, extract_output_features
 from .text_features import (
     ToxicityScorer,
@@ -20,6 +21,9 @@ from .text_features import (
 )
 
 __all__ = [
+    "ClassifierToxicityScorer",
+    "ModelUnavailableError",
+    "SentenceEmbedder",
     "Embedder",
     "FeatureSet",
     "HashingEmbedder",

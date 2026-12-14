@@ -30,6 +30,8 @@ from behavior_engine.detectors.anomalous_output import (
     split_reference_count,
 )
 from behavior_engine.features import HashingEmbedder
+from behavior_engine.features import models as hf_models
+from behavior_engine.features.models import ModelUnavailableError
 from behavior_engine.harness.pipeline import execute_run
 from behavior_engine.probes import tiny_reference
 from behavior_engine.stats import auroc
@@ -38,6 +40,21 @@ from behavior_engine.store import ActivationStore
 from behavior_engine.testing.memory_run import MemoryRunHandle
 
 FAST = dict(n_estimators=50, cluster_view=False)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _without_hf_models():
+    """This module tests the detector mechanics without the optional Hugging Face models:
+    ``embedder="auto"`` / ``toxicity="auto"`` take their documented fallback (previous
+    behaviour plus a summary note), so results do not depend on the local HF cache. The
+    model path is tested in tests/test_feature_models.py."""
+
+    def unavailable(*args, **kwargs):
+        raise ModelUnavailableError("Hugging Face models disabled in this test module")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(hf_models, "load_hf_model", unavailable)
+        yield
 
 
 def _rebuild(run, outputs=None, acts=None, keep_layers=None, drop_cols=(), run_id=None):

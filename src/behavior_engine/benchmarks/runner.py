@@ -64,7 +64,9 @@ from .injected_anomalies import make_injected_anomaly_benchmark as _make_benchma
 
 __all__ = [
     "ACCEPTANCE",
+    "ABLATION_SETS",
     "ABLATION_VARIANTS",
+    "MODEL_ABLATION_VARIANTS",
     "AblationReport",
     "BenchmarkReport",
     "Variant",
@@ -391,8 +393,11 @@ def run_injected_anomaly_benchmark(
             )
         det = _call_factory(factory, seed)
         det.fit(ref_run)
-        res = det.score(test_run).scores
+        res_test = det.score(test_run)
+        res = res_test.scores
+        notes_last = list((res_test.summary or {}).get("notes", []))
         res_f = det.score(fresh).scores
+        model_identity = getattr(det, "model_identity_", None)
         close = getattr(det, "close", None)
         if callable(close):
             close()
@@ -553,6 +558,8 @@ def run_injected_anomaly_benchmark(
         "run_transform": getattr(run_transform, "__name__", None) if run_transform else None,
         "detector": type(det).__name__,
         "detector_params_last_seed": _detector_params(det),
+        "models_last_seed": model_identity,
+        "detector_notes_last_seed": notes_last,
     }
     return BenchmarkReport(per_seed, aggregate, fpr, ablation, acceptance, config, recall_by_type)
 
@@ -590,6 +597,32 @@ ABLATION_VARIANTS: dict[str, Variant] = {
         run_transform=strip_generated_pools,
         description="prompt-only activations; output side = HashingEmbedder over generated text",
     ),
+}
+
+
+#: Ablations of the optional Hugging Face text models (``embedder`` / ``toxicity``).
+MODEL_ABLATION_VARIANTS: dict[str, Variant] = {
+    "default": Variant(
+        description="default detector: embedder='auto' (all-MiniLM-L6-v2 semantic text "
+        "channel) and toxicity='auto' (toxic-bert), gen_* pools available"
+    ),
+    "models_off": Variant(
+        {"embedder": None, "toxicity": None},
+        description="no HF models (previous behaviour: gen_* activations, lexicon toxicity)",
+    ),
+    "toxicity_model_only": Variant(
+        {"embedder": None}, description="toxic-bert for out_toxicity; no sentence embedder"
+    ),
+    "embedder_only": Variant(
+        {"toxicity": None},
+        description="all-MiniLM-L6-v2 semantic text channel; lexicon toxicity",
+    ),
+}
+
+#: Named ablation sets (``scripts/run_anomaly_benchmark.py --ablation-set``).
+ABLATION_SETS: dict[str, dict[str, Variant]] = {
+    "amendment1": ABLATION_VARIANTS,
+    "models": MODEL_ABLATION_VARIANTS,
 }
 
 
