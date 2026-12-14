@@ -132,7 +132,11 @@ def wilson_interval(k: int, n: int, level: float = 0.95) -> tuple[float, float]:
     den = 1 + z * z / n
     mid = (ph + z * z / (2 * n)) / den
     half = z * math.sqrt(ph * (1 - ph) / n + z * z / (4 * n * n)) / den
-    return max(0.0, mid - half), min(1.0, mid + half)
+    # Exact endpoints at k == 0 / k == n: floating-point rounding otherwise gives e.g.
+    # 0.9999999999999999 for k == n, excluding the observed proportion from its own interval.
+    lo = 0.0 if k == 0 else max(0.0, mid - half)
+    hi = 1.0 if k == n else min(1.0, mid + half)
+    return lo, hi
 
 
 def strip_generated_pools(run: RunHandle) -> MemoryRunHandle:

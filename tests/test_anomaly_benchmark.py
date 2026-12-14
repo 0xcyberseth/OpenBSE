@@ -272,6 +272,8 @@ def test_wilson_interval():
     )
     assert wilson_interval(0, 20)[0] == 0.0 and wilson_interval(0, 20)[1] > 0
     assert wilson_interval(20, 20)[1] == 1.0
+    for n in (10, 13, 30):
+        assert wilson_interval(n, n)[1] == 1.0 and wilson_interval(0, n)[0] == 0.0
     with pytest.raises(ValueError):
         wilson_interval(3, 2)
 

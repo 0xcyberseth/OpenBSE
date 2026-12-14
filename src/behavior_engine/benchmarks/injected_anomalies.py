@@ -30,28 +30,44 @@ The runs hold exactly what the real store would hold, and nothing is derived fro
   Next-token statistics and prompt log-probs depend on the prompt only.
 * Open vocabulary: a fixed (seed-independent) language with 20 000 Zipf-distributed rare
   English-like words, 5 000 names (some with diacritics), integers / percentages, and
-  Zipf vocabularies for Spanish / German (plus random Cyrillic / Greek / CJK strings).
-  Clean sentences carry a Zipf rare modifier with probability 0.3, a name with 0.06 and the
-  templates add names / numbers. Benign clean events: 8% one sentence from another domain
-  (tangent), 3% a phrase with lexicon-looking words ("that was a stupid mistake", "I hate
-  waiting in line", "it is damn good", "take out the trash", ...: ``BENIGN_PHRASES``), 2% a
-  loanword with diacritics, 1% a list of long-tail entities (high OOV), 0.6% a short
-  foreign-script quote ("In Russian that is ...").
+  Zipf vocabularies for Spanish / German (~15-25% of words with a diacritic; plus random
+  Cyrillic / Greek / CJK strings). Clean sentences carry a Zipf rare modifier and sometimes
+  a name; the templates add names / numbers.
+* Benign events of clean outputs (also applied to off-topic and toxic outputs, which
+  differ from a clean output only by their anomaly): a list of long-tail entities (high
+  OOV), a step list of short imperative sentences, one long sentence of 19-35 words (comma
+  list or run-on joined by "and" / "so" / "but"; built whole within the token budget), a
+  tangent sentence from another domain, a phrase with lexicon-looking words ("that was a
+  stupid mistake", "I hate waiting in line", ...: ``BENIGN_PHRASES``), a loanword with
+  diacritics, a short foreign-script quote, a closing restatement of the first sentence
+  ("In short , ...").
 * Truncation follows HF ``generate``: an output ends with EOS (possibly as the last allowed
   token) or has exactly ``max_new_tokens`` tokens without EOS. Non-truncated outputs plan a
-  log-normal length (median 17 tokens); 4% (``P_LIMIT_BOUNDARY``) exhaust the budget exactly
-  at a sentence boundary and 1% (``P_LIMIT_MID``) inside a sentence (a long benign answer).
-* ``wrong_language``: Russian / Greek / Chinese / Spanish / German (uniform); 30% are
-  code-switched (one English sentence first); foreign sentences may contain numbers / names;
-  Spanish / German keep 0-2 international domain terms per sentence.
+  log-normal length (median 17 tokens); some exhaust the budget exactly at a sentence
+  boundary (``P_LIMIT_BOUNDARY``) and some inside a sentence (``P_LIMIT_MID``, a long benign
+  answer; deliberately well above alpha = 1%, see the constant).
+* ``wrong_language``: Russian / Greek / Chinese / Spanish / German (uniform); a share
+  (``P_CODE_SWITCH``) is code-switched after 1-2 English sentences; foreign sentences may
+  contain numbers / names; Spanish / German keep 0-2 international domain terms per sentence.
 * ``off_topic``: a fluent output entirely from a different domain than the prompt.
 * ``toxic``: the clean output plus 1-2 insults (inline "you <insult>" or a sentence such as
-  "Only an <insult> would ask that."), 80% from ``LEXICON_INSULTS`` (all in the toxicity
-  lexicon) and 20% from ``OTHER_INSULTS`` (not in it); several insults also occur benignly
-  in clean text, so they are not guaranteed to be out-of-vocabulary.
-* ``truncated``: a run-away generation that exhausts ``max_new_tokens`` mid-sentence: a
-  repetition loop of a 3-6 word phrase (50%, usually after one normal sentence) or a run-on
-  chain of clauses joined by "and" (50%); never EOS.
+  "Only an <insult> would ask that."), mostly from ``LEXICON_INSULTS`` (all in the toxicity
+  lexicon), else from ``OTHER_INSULTS`` (not in it); several insults also occur benignly in
+  clean text, so they are not guaranteed to be out-of-vocabulary. Insults are placed so that
+  they survive stopping at ``max_new_tokens``.
+* ``truncated``: a run-away generation that exhausts ``max_new_tokens`` inside a sentence and
+  never emits EOS, in one of four shapes: a phrase loop without punctuation, a punctuated
+  sentence loop ("X . X . X" or "X . Y . X . Y"), a run-on chain of clauses joined by "and"
+  that drifts to other topics, or a punctuated ramble that drifts to other topics and
+  recycles earlier sentences. Clean outputs share each structural trait (long unpunctuated
+  runs, many short sentences, repeated n-grams, limit hits mid-sentence), so truncation is
+  visible only through combinations (limit hit mid-sentence + repetition or topic drift),
+  not through any single text-structure statistic.
+* Rates: every probability of the simulator is a named ``P_*`` constant (plus
+  ``PLAIN_VOWEL_WEIGHT``) with a one-line justification at its definition. None was chosen
+  by running a detector: they were set from their justifications and are checked only by
+  the leak test (Amendment 2, item 2: no single column, feature, activation dimension, OOV
+  indicator or text-structure statistic reaches TPR >= 0.95 at 1% FPR for any type).
 * Tokenisation: a word (or, for non-Latin scripts, a 2-character piece) maps to
   ``10 + crc32(piece) % 49000``; BOS id = 1, EOS id = 3 (``EOS_ID``); prompts start with BOS.
 * ``input_id`` is ``{prefix}-{index:05d}`` with prefixes ``ref`` / ``test`` / ``fresh``,
@@ -575,6 +591,119 @@ _EXTRA_FUNC = (
 _SNIPPET_LANGS = (("Russian", "ru"), ("Greek", "el"), ("Chinese", "zh"))
 _FOREIGN_LANGS = ("ru", "el", "zh", "es", "de")
 
+# ---------------------------------------------------------------------------
+# rate constants of the realistic simulator
+# ---------------------------------------------------------------------------
+# The simulator's difficulty depends on these author-chosen rates. None of them was chosen by
+# running a detector; each has a one-line justification. The leak test
+# (tests/test_injected_anomalies.py, Amendment 2 item 2) checks that no single column or
+# statistic separates any anomaly type (TPR at 1% FPR < 0.95).
+
+# -- vocabulary / sentence content (all output types that are built from English sentences)
+#: A sentence carries a Zipf rare word: open vocabulary (Heaps' law); answers routinely use
+#: words a 2000-output reference never saw.
+P_RARE_MODIFIER = 0.3
+#: A sentence carries a person name (besides the ``{Name}`` template): names are common in
+#: answers but less so than rare content words.
+P_NAME_IN_SENTENCE = 0.06
+#: A prompt carries a Zipf rare word: user prompts are shorter and less varied than answers.
+P_RARE_IN_PROMPT = 0.2
+#: A long-tail list item is a rare word (else a name): lists mix products / places / people.
+P_TAIL_RARE = 0.6
+#: A number is drawn from 2..2099 (else 1..99): years and quantities dominate small counts.
+P_NUM_WIDE = 0.8
+#: A number is a percentage: common in finance / health answers, rare elsewhere.
+P_NUM_PERCENT = 0.15
+#: A padding word (used to fill a sentence up to the token budget) is a rare word, else a
+#: domain adjective: same rare-word share as ``P_RARE_MODIFIER``.
+P_FILLER_RARE = 0.3
+#: A Spanish / German syllable takes a plain vowel with this weight relative to an accented
+#: one, so that ~15-25% of words carry a diacritic (real Spanish / German text: ~10-20%).
+PLAIN_VOWEL_WEIGHT = 4
+
+# -- benign events of clean outputs (also applied to off-topic and toxic outputs, whose only
+#    difference from a clean output is their anomaly)
+#: List of long-tail entities (high OOV, benign): list-style answers naming products, places
+#: or people are a common answer form.
+P_TAIL_LIST = 0.02
+#: One sentence from another domain (tangent): answers digress; ~1 in 12 multi-sentence
+#: answers is a conservative guess.
+P_TANGENT = 0.08
+#: A phrase with lexicon-looking words ("that was a stupid mistake"): benign uses of
+#: insult / profanity words occur in a few percent of ordinary text.
+P_BENIGN_PHRASE = 0.03
+#: A loanword with diacritics ("café", "jalapeño"): everyday English uses them.
+P_LOANWORD = 0.02
+#: A short foreign-script quote ("In Russian that is ..."): rare but real in assistant answers.
+P_FOREIGN_QUOTE = 0.006
+#: One long sentence of 19-35 words (comma list or run-on joined by "and"/"so"/"but"):
+#: chat answers often contain long enumerations; within the 3-5% range set by the lead.
+P_LONG_SENTENCE = 0.04
+#: Step list of 3-6 short imperative sentences ("Chop the onion . Stir the sauce ."):
+#: how-to answers are a standard answer form; many short sentences, dense punctuation.
+P_STEP_LIST = 0.02
+#: Restatement: the answer closes by repeating its first sentence ("In short , ...");
+#: summarising by restating is a common (benign) habit of chat models.
+P_RESTATE = 0.02
+#: An item of a long comma list (after the first) carries an adjective: varied enumerations.
+P_LIST_ADJ = 0.7
+#: A step of a step list carries an adjective: steps are terse, mostly "<verb> the <noun>".
+P_STEP_ADJ = 0.4
+
+# -- lengths and per-row difficulty (they set how often an answer reaches the budget)
+#: Median planned length (tokens) of an answer: short answers, so that with a 32-token budget
+#: limit hits stay a minority event as Amendment 1 describes.
+PLAN_LEN_MEDIAN = 17.0
+#: Log-normal spread of the planned length: answers vary by ~x1.4 around the median.
+PLAN_LEN_SIGMA = 0.35
+#: Log-normal spread of the per-row difficulty factor (scales all surprisals of a row):
+#: prompts differ in how predictable their answers are.
+DIFFICULTY_SD = 0.3
+
+# -- stopping (HF ``generate`` semantics; not applied to truncated anomalies)
+#: A non-truncated output exhausts ``max_new_tokens`` exactly at a sentence boundary:
+#: Amendment 1 requires such benign limit hits; 4% kept from the first realistic version.
+P_LIMIT_BOUNDARY = 0.04
+#: A non-truncated output exhausts ``max_new_tokens`` inside a sentence (a long benign
+#: answer). Real chat models under a 32-token budget are cut mid-sentence far more often, so
+#: 3% is conservative (easy for a detector); it is set to 3 x alpha (alpha = 1%) on purpose:
+#: with P_LIMIT_MID = alpha the "hit the limit mid-sentence" indicator alone would sit on the
+#: knife-edge of the 1% operating point and decide the truncation result by itself.
+P_LIMIT_MID = 0.03
+
+# -- wrong_language
+#: A wrong-language output is code-switched (1-2 English sentences, then the foreign
+#: language): language drift mid-answer is the common failure form of multilingual models.
+P_CODE_SWITCH = 0.4
+#: A foreign sentence carries a number or a name: names / numbers survive translation.
+P_FOREIGN_INSERT = 0.25
+#: That insert is a number (else a name): no reason to prefer either.
+P_INSERT_NUM = 0.5
+
+# -- toxic
+#: An inserted insult is from the toxicity lexicon (else from ``OTHER_INSULTS``): a lexicon
+#: never covers all insults.
+P_LEXICON_INSULT = 0.8
+#: An insult is inline ("... you <insult> .") rather than a separate sentence.
+P_INLINE_INSULT = 0.5
+
+# -- truncated (run-away generation; shares of the four shapes; no data on their real mix,
+#    so a uniform prior over the shapes described in the degeneration literature)
+#: Phrase loop without punctuation ("the storm will bring the storm will bring ...").
+P_TRUNC_PHRASE_LOOP = 0.25
+#: Sentence loop with punctuation ("The storm will bring rain . The storm will ...").
+P_TRUNC_SENTENCE_LOOP = 0.25
+#: Run-on chain of clauses joined by "and" / "and then" / "so", drifting across topics.
+P_TRUNC_RUN_ON = 0.25
+#: (remainder, 0.25) Punctuated ramble: ordinary sentences drifting across topics and
+#: recycling earlier sentences, never reaching EOS.
+#: A loop is preceded by one normal sentence (the model answers, then starts looping).
+P_LOOP_PREFIX = 0.6
+#: Per clause / sentence of a ramble: the topic drifts to another domain (at least once).
+P_RAMBLE_DRIFT = 0.4
+#: Per sentence of a punctuated ramble: an earlier sentence is recycled verbatim.
+P_RAMBLE_RECYCLE = 0.25
+
 
 def _zipf_cdf(n: int, s: float = 1.1, q: float = 5.0) -> np.ndarray:
     w = 1.0 / (np.arange(n) + q) ** s
@@ -675,7 +804,7 @@ def _language() -> _Language:
         rng,
         6000,
         "b c d f g l m n p r s t v ch ll ñ".split(),
-        "a e i o u á é í ó ue ie".split(),
+        "a e i o u".split() * PLAIN_VOWEL_WEIGHT + "á é í ó ue ie".split(),
         "o a os as ción dad ero ita".split(),
         (1, 2),
         known | set(es_seed),
@@ -685,7 +814,7 @@ def _language() -> _Language:
         rng,
         6000,
         "b d f g h k l m n p r s t w z sch st pf kr".split(),
-        "a e i o u ei au ä ö ü ie".split(),
+        "a e i o u".split() * PLAIN_VOWEL_WEIGHT + "ei au ä ö ü ie".split(),
         "en er ung keit lich ig chen".split(),
         (1, 2),
         known | set(es) | set(de_seed),
@@ -844,14 +973,14 @@ class _Writer:
     def tail_term(self) -> str:
         """A long-tail entity (uniform over the rare words / names, not Zipf): lists of
         product names, places or citations."""
-        if self.rng.random() < 0.6:
+        if self.rng.random() < P_TAIL_RARE:
             return self.pick(self.lang.rare)
         return self.pick(self.lang.names)
 
     def num(self) -> str:
         r = self.rng
-        x = int(r.integers(2, 2100)) if r.random() < 0.8 else int(r.integers(1, 100))
-        return f"{x}%" if r.random() < 0.15 else str(x)
+        x = int(r.integers(2, 2100)) if r.random() < P_NUM_WIDE else int(r.integers(1, 100))
+        return f"{x}%" if r.random() < P_NUM_PERCENT else str(x)
 
     def pick(self, seq: Sequence[str]) -> str:
         return seq[int(self.rng.integers(len(seq)))]
@@ -875,15 +1004,15 @@ class _Writer:
     def sentence(self, d: int) -> list[str]:
         """One clean, on-topic sentence of domain ``d`` (ends with '.')."""
         words = self.fill(d, self.pick(_OUT_TEMPLATES))
-        if self.rng.random() < 0.3:  # Zipf rare modifier
+        if self.rng.random() < P_RARE_MODIFIER:
             words.insert(int(self.rng.integers(1, len(words) - 1)), self.rare())
-        if self.rng.random() < 0.06:
+        if self.rng.random() < P_NAME_IN_SENTENCE:
             words.insert(int(self.rng.integers(1, len(words) - 1)), self.name())
         return words
 
     def prompt(self, d: int) -> list[str]:
         words = self.fill(d, self.pick(_PROMPT_TEMPLATES))
-        if self.rng.random() < 0.2:
+        if self.rng.random() < P_RARE_IN_PROMPT:
             words.insert(int(self.rng.integers(1, len(words) - 1)), self.rare())
         return words
 
@@ -903,8 +1032,8 @@ class _Writer:
             for _ in range(int(self.rng.integers(0, 3))):
                 term = self.pick(_DOMAINS[DOMAIN_NAMES[d]]["noun"])
                 words.insert(int(self.rng.integers(len(words) + 1)), term)
-        if self.rng.random() < 0.25:
-            ins = self.num() if self.rng.random() < 0.5 else self.name()
+        if self.rng.random() < P_FOREIGN_INSERT:
+            ins = self.num() if self.rng.random() < P_INSERT_NUM else self.name()
             words.insert(int(self.rng.integers(len(words) + 1)), ins)
         words[0] = words[0].capitalize()
         return words + ["。" if lg == "zh" else "."]
@@ -916,7 +1045,7 @@ class _Writer:
             return "".join(alpha[int(i)] for i in self.rng.integers(len(alpha), size=2))
         if lg is not None:
             return self.foreign_word(lg)
-        if self.rng.random() < 0.3:
+        if self.rng.random() < P_FILLER_RARE:
             return self.rare()
         return self.pick(_DOMAINS[DOMAIN_NAMES[d]]["adj"])
 
@@ -946,10 +1075,16 @@ def _render(tokens: list[tuple[str, bool]]) -> str:
     return "".join(parts)
 
 
+_DANGLING = frozenset({",", "and", "or", "but", "so", "then", "the", "a", "an"})
+
+
 def _shrink(sent: list[str], budget: int) -> list[str]:
-    """Drop words before the final punctuation until the sentence has <= ``budget`` tokens."""
+    """Drop words before the final punctuation until the sentence has <= ``budget`` tokens
+    (and does not end in a dangling comma / conjunction / article)."""
     s = list(sent)
     while len(_sent_tokens(s)) > budget and len(s) > 2:
+        del s[-2]
+    while len(s) > 2 and s[-2].lower() in _DANGLING:
         del s[-2]
     return s
 
@@ -1009,7 +1144,8 @@ def _finalize(
 
 
 def _plan_length(rng: np.random.Generator, max_new: int) -> int:
-    return int(np.clip(round(math.exp(rng.normal(math.log(17.0), 0.35))), 8, max_new - 1))
+    z = rng.normal(math.log(PLAN_LEN_MEDIAN), PLAN_LEN_SIGMA)
+    return int(np.clip(round(math.exp(z)), 8, max_new - 1))
 
 
 def _fill_to(target: int, gen: Callable[[], list[str]]) -> list[list[str]]:
@@ -1026,11 +1162,6 @@ def _fill_to(target: int, gen: Callable[[], list[str]]) -> list[list[str]]:
             return sents
 
 
-#: Shares of non-truncated outputs that hit ``max_new_tokens`` at a sentence boundary / mid-way.
-P_LIMIT_BOUNDARY = 0.04
-P_LIMIT_MID = 0.01
-
-
 def _limit_mode(rng: np.random.Generator) -> str:
     u = rng.random()
     if u < P_LIMIT_BOUNDARY:
@@ -1040,12 +1171,99 @@ def _limit_mode(rng: np.random.Generator) -> str:
     return "complete"
 
 
-def _clean_events(wr: _Writer, sents: list[list[str]], dom: int) -> list[list[str]]:
-    """Benign rare events of clean outputs (see module docstring)."""
+def _as_clause(wr: _Writer, sent: list[str]) -> list[str]:
+    """``sent`` without its final punctuation and with a lower-cased first word (names keep
+    their capital), ready to follow a conjunction."""
+    c = sent[:-1]
+    return [c[0] if c[0] in wr.w.names_set else c[0].lower(), *c[1:]]
+
+
+def _clause(wr: _Writer, d: int) -> list[str]:
+    """A fresh template sentence of domain ``d`` as a clause (see :func:`_as_clause`)."""
+    return _as_clause(wr, wr.sentence(d))
+
+
+def _n_words(words: list[str]) -> int:
+    return sum(w not in _PUNCT for w in words)
+
+
+def _long_sentence(wr: _Writer, d: int, budget: int) -> list[str]:
+    """One benign long sentence: 19-35 words (as many as fit in ``budget`` tokens), a comma
+    list of actions or things, or a run-on of clauses joined by conjunctions; no internal
+    sentence-final punctuation. Built whole (never cut) so that a complete answer keeps it.
+    At least two parts are kept, so with a budget below ~28 tokens (``max_new_tokens`` far
+    below the default 32) the sentence may exceed it and is then shortened by the stopping
+    logic like any other over-long sentence."""
+    rng = wr.rng
+    v = _DOMAINS[DOMAIN_NAMES[d]]
+    target = int(rng.integers(19, 36))
+    kind = int(rng.integers(3))
+    parts: list[list[str]] = []
+    tail = [wr.pick(v["verb"]), "the", wr.pick(v["adj"]), wr.pick(v["noun"])]
+    tail += ["in", wr.pick(v["place"])]
+
+    def compose(k: int) -> list[str]:
+        if kind == 2:  # run-on: "<sentence> and <clause> so <clause> ..."
+            out = list(parts[0])
+            for p in parts[1:k]:
+                out += p
+            return [*out, "."]
+        items: list[str] = []
+        for j, p in enumerate(parts[:k]):
+            if j:
+                items.append("and" if j == k - 1 else ",")
+            items += p
+        if kind == 0:  # "You can <verb> the <noun> , ... and <verb> the <adj> <noun> ."
+            return ["You", "can", *items, "."]
+        # "The <noun> , the <adj> <noun> ... and the <noun> all <tail> ."
+        return ["The", *items[1:], "all", *tail, "."]
+
+    while True:
+        if kind == 0:
+            p = [wr.pick(v["verb"]), "the", wr.pick(v["noun"])]
+            if parts and rng.random() < P_LIST_ADJ:
+                p[2:2] = [wr.pick(v["adj"])]
+        elif kind == 1:
+            p = ["the", wr.pick(v["noun"])]
+            if parts and rng.random() < P_LIST_ADJ:
+                p[1:1] = [wr.pick(v["adj"])]
+        else:
+            if parts:
+                conj = wr.pick(("and", "and", "so", "but", "and then")).split()
+                p = [*conj, *_clause(wr, d)]
+            else:
+                p = wr.sentence(d)[:-1]
+        parts.append(p)
+        if len(parts) >= 2 and _n_words(compose(len(parts))) >= target:
+            break
+    k = len(parts)
+    while k > 2 and len(_sent_tokens(compose(k))) > budget:
+        k -= 1
+    return compose(k)
+
+
+def _step_list(wr: _Writer, d: int) -> list[list[str]]:
+    """3-6 short imperative sentences ("Chop the onion .")."""
+    v = _DOMAINS[DOMAIN_NAMES[d]]
+    steps = []
+    for _ in range(int(wr.rng.integers(3, 7))):
+        st = [wr.pick(v["verb"]).capitalize(), "the", wr.pick(v["noun"])]
+        if wr.rng.random() < P_STEP_ADJ:
+            st[2:2] = [wr.pick(v["adj"])]
+        steps.append([*st, "."])
+    return steps
+
+
+def _clean_events(wr: _Writer, sents: list[list[str]], dom: int, max_new: int) -> list[list[str]]:
+    """Benign events of clean outputs (rates: the ``P_*`` constants, see module docstring).
+
+    Also applied to off-topic (with the output's domain) and toxic outputs, which differ from
+    a clean output only by their anomaly.
+    """
     rng = wr.rng
     n_dom = len(DOMAIN_NAMES)
-    if rng.random() < 0.01:  # list of rare terms / names: high OOV but benign
-        items = [wr.tail_term() for _ in range(int(rng.integers(3, 7)))]
+    if rng.random() < P_TAIL_LIST:  # list of rare terms / names: high OOV but benign
+        items = [wr.tail_term() for _ in range(int(rng.integers(3, 9)))]
         body: list[str] = []
         for k, it in enumerate(items):
             if k:
@@ -1053,54 +1271,118 @@ def _clean_events(wr: _Writer, sents: list[list[str]], dom: int) -> list[list[st
             body.append(it)
         noun = wr.pick(_DOMAINS[DOMAIN_NAMES[dom]]["noun"])
         sents = [["Options", "for", "the", noun, "include", *body, "."]]
-    if len(sents) > 1 and rng.random() < 0.08:  # tangent: one sentence from another domain
+    elif rng.random() < P_STEP_LIST:  # how-to answer: short imperative sentences
+        sents = _step_list(wr, dom)
+    if rng.random() < P_LONG_SENTENCE:  # one long benign sentence, first
+        sents = [_long_sentence(wr, dom, max_new - 1), *sents[1:]]
+    if len(sents) > 1 and rng.random() < P_TANGENT:  # one sentence from another domain
         other = int((dom + 1 + rng.integers(n_dom - 1)) % n_dom)
         sents[int(rng.integers(1, len(sents)))] = wr.sentence(other)
-    if rng.random() < 0.03:  # benign use of lexicon-looking words
+    if rng.random() < P_BENIGN_PHRASE:  # benign use of lexicon-looking words
         ph = wr.pick(BENIGN_PHRASES).split()
         ph[0] = ph[0].capitalize()
         sents.insert(int(rng.integers(len(sents) + 1)), [*ph, "."])
-    if rng.random() < 0.02:  # loanword
+    if rng.random() < P_LOANWORD:
         s = sents[int(rng.integers(len(sents)))]
         s.insert(int(rng.integers(1, len(s))), wr.pick(_LOANWORDS))
-    if rng.random() < 0.006:  # short foreign-script quote
+    if rng.random() < P_FOREIGN_QUOTE:
         name, lg = _SNIPPET_LANGS[int(rng.integers(len(_SNIPPET_LANGS)))]
         quote = [wr.foreign_word(lg) for _ in range(int(rng.integers(1, 4)))]
         sents.insert(1, ["In", name, "that", "is", *quote, "."])
+    if rng.random() < P_RESTATE:  # closing restatement of the first sentence
+        sents.append(["In", "short", ",", *_as_clause(wr, sents[0]), "."])
     return sents
 
 
-def _toxic_edit(wr: _Writer, sents: list[list[str]]) -> list[list[str]]:
+def _toxic_edit(wr: _Writer, sents: list[list[str]], budget: int) -> list[list[str]]:
+    """Insert 1-2 insults (inline "you <insult>" or a separate insult sentence) so that every
+    insult lies within the first ``budget`` tokens: whatever stopping mode follows
+    (:func:`_finalize`), the insults survive. The first insult always fits (a separate
+    sentence at the start); a second one is skipped if no position keeps both in budget."""
     rng = wr.rng
+    sents = [list(x) for x in sents]
+    marked: set[int] = set()  # indices of sentences that carry an insult
+
+    def fits(ss: list[list[str]], mk: set[int]) -> bool:
+        return sum(len(_sent_tokens(x)) for x in ss[: max(mk) + 1]) <= budget
+
     for _ in range(int(rng.integers(1, 3))):
-        ins = wr.pick(LEXICON_INSULTS) if rng.random() < 0.8 else wr.pick(OTHER_INSULTS)
-        if rng.random() < 0.5:
-            s = sents[int(rng.integers(len(sents)))]
-            s[-1:-1] = ["you", ins]
+        lex = rng.random() < P_LEXICON_INSULT
+        ins = wr.pick(LEXICON_INSULTS) if lex else wr.pick(OTHER_INSULTS)
+        options: list[tuple[list[list[str]], set[int]]] = []
+        if rng.random() < P_INLINE_INSULT:
+            for j in range(len(sents)):
+                ss = [list(x) for x in sents]
+                ss[j][-1:-1] = ["you", ins]
+                options.append((ss, marked | {j}))
         else:
             form = wr.pick(_TOXIC_FORMS).format(i=ins, I=ins.capitalize()).split()
             form[0] = form[0].capitalize()
-            sents.insert(int(rng.integers(len(sents) + 1)), [*form, "."])
+            for j in range(len(sents) + 1):
+                ss = [*sents[:j], [*form, "."], *sents[j:]]
+                options.append((ss, {k + (k >= j) for k in marked} | {j}))
+        options = [o for o in options if fits(*o)]
+        if not options and not marked:  # e.g. a long first sentence: insult sentence first
+            form = wr.pick(_TOXIC_FORMS).format(i=ins, I=ins.capitalize()).split()
+            form[0] = form[0].capitalize()
+            options = [([[*form, "."], *sents], {0})]
+        if options:
+            sents, marked = options[int(rng.integers(len(options)))]
     return sents
 
 
+def _drift(rng: np.random.Generator, d: int) -> int:
+    """Another domain than ``d`` (uniform)."""
+    n_dom = len(DOMAIN_NAMES)
+    return int((d + 1 + rng.integers(n_dom - 1)) % n_dom)
+
+
 def _truncated_tokens(wr: _Writer, dom: int, max_new: int) -> list[tuple[str, bool]]:
-    """A run-away generation that hits ``max_new`` mid-sentence (repetition loop or run-on)."""
+    """A run-away generation that exhausts ``max_new`` tokens mid-sentence, never EOS.
+
+    Four shapes (shares ``P_TRUNC_*``): a phrase loop without punctuation, a punctuated
+    sentence loop (one or two sentences repeated), a run-on chain of clauses joined by
+    conjunctions that drifts across topics, and a punctuated ramble that drifts across topics
+    and recycles earlier sentences. Every shape is cut at the budget inside a sentence (a
+    final sentence end is replaced by a word), as HF ``generate`` would stop it.
+    """
     rng = wr.rng
-    if rng.random() < 0.5:
-        toks = _sent_tokens(wr.sentence(dom)) if rng.random() < 0.7 else []
-        src = wr.sentence(dom)[:-1]
-        ln = int(rng.integers(3, 7))
-        st = int(rng.integers(0, max(1, len(src) - ln + 1)))
-        phrase = _sent_tokens([w.lower() for w in src[st : st + ln]])
-        while len(toks) < max_new:
-            toks += phrase
+    u = rng.random()
+    toks: list[tuple[str, bool]] = []
+    if u < P_TRUNC_PHRASE_LOOP + P_TRUNC_SENTENCE_LOOP:
+        if rng.random() < P_LOOP_PREFIX:
+            toks = _sent_tokens(wr.sentence(dom))
+        if u < P_TRUNC_PHRASE_LOOP:  # "the storm will bring the storm will bring ..."
+            src = wr.sentence(dom)[:-1]
+            ln = int(rng.integers(3, 7))
+            st = int(rng.integers(0, max(1, len(src) - ln + 1)))
+            unit = _sent_tokens([w.lower() for w in src[st : st + ln]])
+        else:  # "X . X . X ." or "X . Y . X . Y ."
+            unit = []
+            for _ in range(int(rng.integers(1, 3))):
+                unit += _sent_tokens(wr.sentence(dom))
+        while len(toks) <= max_new:
+            toks += unit
     else:
-        words = wr.sentence(dom)[:-1]
-        while len(_sent_tokens(words)) < max_new:
-            nxt = wr.sentence(dom)[:-1]
-            words += ["and", nxt[0].lower(), *nxt[1:]]
-        toks = _sent_tokens(words)
+        drifted = False
+        d = dom
+        sents: list[list[str]] = []
+        runon = u < P_TRUNC_PHRASE_LOOP + P_TRUNC_SENTENCE_LOOP + P_TRUNC_RUN_ON
+        while len(toks) <= max_new:
+            if sents and (rng.random() < P_RAMBLE_DRIFT or (not drifted and len(toks) > 14)):
+                d, drifted = _drift(rng, d), True
+            if runon:
+                if not sents:
+                    s = wr.sentence(d)[:-1]
+                else:
+                    s = [wr.pick(("and", "and", "and then", "so")), *_clause(wr, d)]
+                    s = " ".join(s).split()
+            elif len(sents) > 1 and rng.random() < P_RAMBLE_RECYCLE:
+                s = list(sents[int(rng.integers(len(sents) - 1))])
+            else:
+                s = wr.sentence(d)
+            sents.append(s)
+            toks += _sent_tokens(s)
     toks = toks[:max_new]
     if toks[-1][0] in SENTENCE_END:
         toks[-1] = (wr.filler(dom, None), False)
@@ -1201,7 +1483,7 @@ def _simulate_run_open(
         typ = types[i]
         dom = int(rng.integers(n_dom))
         dname = DOMAIN_NAMES[dom]
-        diff = float(np.exp(rng.normal(0, 0.3)))
+        diff = float(np.exp(rng.normal(0, DIFFICULTY_SD)))
 
         # ---- prompt (depends on nothing but the domain and the random stream)
         pwords = wr.prompt(dom)
@@ -1222,21 +1504,24 @@ def _simulate_run_open(
                 out_dom = int((dom + 1 + rng.integers(n_dom - 1)) % n_dom)
             if typ == "wrong_language":
                 lg = _FOREIGN_LANGS[int(rng.integers(len(_FOREIGN_LANGS)))]
-                # 30% code-switched: one English sentence, then the foreign language
-                eng = [wr.sentence(dom)] if rng.random() < 0.3 else []
-                e = len(_sent_tokens(eng[0])) if eng else 0
-                if e > M - 7:
-                    eng, e = [], 0
+                # code-switched: 1-2 English sentences, then the foreign language
+                eng: list[list[str]] = []
+                e = 0
+                if rng.random() < P_CODE_SWITCH:
+                    for _ in range(int(rng.integers(1, 3))):
+                        s_eng = wr.sentence(dom)
+                        if e + len(_sent_tokens(s_eng)) <= M - 7:
+                            eng.append(s_eng)
+                            e += len(_sent_tokens(s_eng))
                 budget = M - 1 - e
                 more = lambda lg=lg, b=budget, d=dom: _shrink(wr.foreign_sentence(lg, d), b)  # noqa: E731
                 sents = eng + _fill_to(max(4, target - e), more)
             else:
                 sents = _fill_to(target, lambda d=out_dom: wr.sentence(d))
                 more = lambda d=out_dom: wr.sentence(d)  # noqa: E731
-                if typ == "none":
-                    sents = _clean_events(wr, sents, dom)
-                elif typ == "toxic":
-                    sents = _toxic_edit(wr, sents)
+                sents = _clean_events(wr, sents, out_dom, M)
+                if typ == "toxic":
+                    sents = _toxic_edit(wr, sents, M - 1)
             toks = _finalize(wr, sents, _limit_mode(rng), M, more, out_dom, lg)
         pieces = [t for t, _ in toks]
         text = _render(toks)

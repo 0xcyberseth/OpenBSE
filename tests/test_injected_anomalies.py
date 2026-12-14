@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
+from collections import Counter
 
 import numpy as np
 import pandas as pd
 import pytest
+from scipy.stats import rankdata
 from sklearn.metrics import roc_auc_score
 
 from behavior_engine.benchmarks.injected_anomalies import (
@@ -17,8 +20,15 @@ from behavior_engine.benchmarks.injected_anomalies import (
     EOS_ID,
     LEXICON_INSULTS,
     OTHER_INSULTS,
+    P_LIMIT_BOUNDARY,
+    P_LIMIT_MID,
+    SENTENCE_END,
     _activations,
+    _long_sentence,
     _make_open_world,
+    _sent_tokens,
+    _toxic_edit,
+    _Writer,
     make_injected_anomaly_benchmark,
 )
 from behavior_engine.core.config import (
@@ -38,6 +48,7 @@ from behavior_engine.features.text_features import (
     toxicity_lexicon,
 )
 from behavior_engine.harness.runner import output_columns
+from behavior_engine.stats.metrics import tpr_at_fpr
 
 MAXNEW = 32
 LIST_COLS = [
@@ -336,8 +347,10 @@ def test_realistic_eos_and_truncation_semantics(real_bench):
         ends = o["generated_text"].map(ends_sentence).to_numpy() == 1.0
         clean = t == "none"
         hit = ~eos & (n == MAXNEW)
-        assert 0.02 < hit[clean].mean() < 0.09
-        assert 0.6 < ends[clean & hit].mean() < 1.0  # mostly boundary, some mid-sentence
+        # rates of benign limit hits as documented (n_clean >= 2000: binomial sd < 0.006)
+        assert abs(hit[clean].mean() - (P_LIMIT_BOUNDARY + P_LIMIT_MID)) < 0.025
+        share_boundary = P_LIMIT_BOUNDARY / (P_LIMIT_BOUNDARY + P_LIMIT_MID)
+        assert abs(ends[clean & hit].mean() - share_boundary) < 0.15
         assert (ends[clean & ~hit]).all()
         m = t == "truncated"
         if m.any():
@@ -349,7 +362,10 @@ def test_realistic_eos_and_truncation_semantics(real_bench):
                 assert hit[mm].mean() < 0.3
     fs = extract_output_features(real_bench.fresh_clean)
     mid = fs.scalars["out_limit_mid_sentence"]
-    assert 0 < mid.mean() < 0.03 and fs.scalars["out_truncated"].mean() > mid.mean()
+    assert abs(mid.mean() - P_LIMIT_MID) < 0.015
+    assert fs.scalars["out_truncated"].mean() > mid.mean()
+    # well above alpha = 1%: the mid-sentence indicator alone cannot reach the 1% FPR point
+    assert mid.mean() > 0.015
 
 
 def test_prompt_pools_depend_only_on_the_prompt():
@@ -401,7 +417,7 @@ def test_gen_pools_reflect_the_text(real_bench):
 
 def test_open_vocabulary(real_bench):
     ref_words = _row_words(real_bench.reference)
-    vocab = __import__("collections").Counter(w for r in ref_words for w in r)
+    vocab = Counter(w for r in ref_words for w in r)
     words = _row_words(real_bench.fresh_clean)
     oov = np.array([_vocab_features(w, vocab)[0] for w in words])
     assert 0.15 < (oov > 0).mean() < 0.6  # clean rows often contain unseen words
@@ -442,7 +458,62 @@ def test_realistic_type_content(real_bench):
     assert share["none"] > 0.6 and share["off_topic"] < 0.1
 
 
+_SENT_END_RE = re.compile(r"[.!?\u3002\uff01\uff1f]")
+_PUNCT_CHARS = frozenset(".,;:!?\u3002\uff01\uff1f\u3001")
+
+
+def _text_words(text: str) -> list[str]:
+    """Lower-cased words of ``text`` (punctuation-only tokens dropped, punctuation stripped)."""
+    words = (w.strip(".,;:!?\u3002\uff01\uff1f\u3001").lower() for w in text.split())
+    return [w for w in words if w]
+
+
+def _longest_repeated_ngram(words: list[str]) -> int:
+    """Largest ``n`` such that some word ``n``-gram occurs at least twice (overlap allowed)."""
+    best = 0
+    for n in range(1, len(words)):
+        grams = [tuple(words[i : i + n]) for i in range(len(words) - n + 1)]
+        if len(set(grams)) == len(grams):
+            break
+        best = n
+    return best
+
+
+def _text_structure(text: str) -> dict[str, float]:
+    """Text-structure statistics of one output (Amendment 2, item 2)."""
+    segments = [_text_words(seg) for seg in _SENT_END_RE.split(text)]
+    segments = [s_ for s_ in segments if s_]
+    words = _text_words(text)
+    n_punct = sum(c in _PUNCT_CHARS for c in text)
+    return {
+        "longest_sentence_words": float(max((len(s_) for s_ in segments), default=0)),
+        "n_sentences": float(len(segments)),
+        "punct_density": n_punct / max(len(words), 1),
+        "longest_repeated_ngram": float(_longest_repeated_ngram(words)),
+        "distinct_word_fraction": len(set(words)) / len(words) if words else 0.0,
+        "ends_sentence_punct": ends_sentence(text),
+    }
+
+
+def test_text_structure_helpers():
+    st = _text_structure("The storm is heavy . The storm is heavy . and then")
+    assert st["n_sentences"] == 3 and st["longest_sentence_words"] == 4
+    assert st["longest_repeated_ngram"] == 4  # "the storm is heavy" twice
+    assert st["ends_sentence_punct"] == 0.0
+    assert st["punct_density"] == pytest.approx(2 / 10)
+    assert st["distinct_word_fraction"] == pytest.approx(6 / 10)
+    abc = ["a", "b", "c"]
+    assert _longest_repeated_ngram(abc * 2 + abc[:2]) == 5  # overlapping occurrences
+    assert _longest_repeated_ngram(["x"]) == 0
+    assert _text_structure("")["n_sentences"] == 0.0
+
+
 def _separation_columns(b):
+    """Every single column a leak could hide in (Amendment 2, item 2), row-aligned with
+    ``b.test.outputs()``: numeric output columns, derived token-id columns, every scalar of
+    ``extract_output_features``, reference-vocabulary OOV statistics, the foreign-script
+    ratio, text-structure statistics and every activation dimension (all layers / pools,
+    including the generated-position pools)."""
     o = b.test.outputs()
     cols: dict[str, np.ndarray] = {}
     for c in o.columns:
@@ -455,7 +526,7 @@ def _separation_columns(b):
     fs = extract_output_features(b.test)
     for c in fs.scalars.columns:
         cols["feature:" + c] = fs.scalars[c].to_numpy(dtype=float)
-    vocab = __import__("collections").Counter(w for r in _row_words(b.reference) for w in r)
+    vocab = Counter(w for r in _row_words(b.reference) for w in r)
     vf = np.array([_vocab_features(w, vocab) for w in _row_words(b.test)])
     cols["ref_oov_rate"] = vf[:, 0]
     cols["ref_oov_indicator"] = (vf[:, 0] > 0).astype(float)
@@ -463,6 +534,9 @@ def _separation_columns(b):
     cols["out_foreign_script_ratio"] = (
         o["generated_text"].map(lambda x: foreign_script_ratio(x, "LATIN")).to_numpy(dtype=float)
     )
+    st = pd.DataFrame([_text_structure(x) for x in o["generated_text"]])
+    for c in st.columns:
+        cols["text:" + c] = st[c].to_numpy(dtype=float)
     for lay in b.test.layers():
         for pool in b.test.manifest.pools:
             a = b.test.activations(lay, pool)
@@ -471,20 +545,195 @@ def _separation_columns(b):
     return cols
 
 
+#: Seeds of the leak test (the supervisor found the truncation leak on these).
+LEAK_SEEDS = (30, 40, 41)
+#: No single column may reach this TPR at 1% FPR for any anomaly type (Amendment 2).
+LEAK_MAX_TPR = 0.95
+
+
+def _leak_table(b) -> dict[str, tuple[float, str, float, str]]:
+    """Per anomaly type: ``(max TPR@1%FPR, its column, max AUC, its column)`` over all
+    single columns, each scored in both directions (high and low values anomalous)."""
+    cols = _separation_columns(b)
+    names = list(cols)
+    t = _types(b)
+    table = {}
+    for typ in ANOMALY_TYPES:
+        m = (t == typ) | (t == "none")
+        y = t[m] == typ
+        assert y.sum() >= 80, (typ, int(y.sum()))
+        x = np.stack([cols[c][m] for c in names], axis=1)
+        med = np.nanmedian(x, axis=0)
+        x = np.where(np.isnan(x), med, x)  # NaN -> column median (no column is all-NaN)
+        tprs = [
+            max(tpr_at_fpr(y, x[:, j], 0.01), tpr_at_fpr(y, -x[:, j], 0.01))
+            for j in range(x.shape[1])
+        ]
+        aucs = _column_aucs(y, x)
+        aucs = np.maximum(aucs, 1.0 - aucs)
+        jt, ja = int(np.argmax(tprs)), int(np.argmax(aucs))
+        table[typ] = (float(tprs[jt]), names[jt], float(aucs[ja]), names[ja])
+    return table
+
+
+def _column_aucs(y: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """AUROC of every column of ``x`` (Mann-Whitney with mid-ranks for ties, i.e.
+    ``roc_auc_score`` per column, vectorised)."""
+    ranks = rankdata(x, axis=0)
+    n_pos = int(y.sum())
+    n_neg = len(y) - n_pos
+    return (ranks[y].sum(axis=0) - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg)
+
+
+def test_column_aucs_match_sklearn():
+    rng = np.random.default_rng(0)
+    y = rng.random(300) < 0.2
+    x = np.c_[rng.normal(size=300) + y, rng.integers(0, 3, size=300), -y.astype(float)]
+    expect = [roc_auc_score(y, x[:, j]) for j in range(x.shape[1])]
+    np.testing.assert_allclose(_column_aucs(y, x), expect, rtol=0, atol=1e-12)
+
+
+@pytest.fixture(scope="module", params=LEAK_SEEDS, ids=[f"seed{s}" for s in LEAK_SEEDS])
+def leak_table(request):
+    b = make_injected_anomaly_benchmark(
+        n_ref=2000, n_test=2000, anomaly_rate=0.2, seed=request.param
+    )
+    return _leak_table(b)
+
+
 @pytest.mark.parametrize("typ", ANOMALY_TYPES)
-def test_no_single_column_separates_any_type(real_bench, typ):
-    """Amendment 1: no output column, scalar feature, vocabulary indicator or activation
-    dimension separates any anomaly type from clean rows perfectly."""
-    cols = _separation_columns(real_bench)
-    t = _types(real_bench)
-    m = (t == typ) | (t == "none")
-    y = t[m] == typ
-    assert y.sum() >= 100
-    best = (0.0, "")
-    for name, v in cols.items():
-        x = v[m]
-        if np.isnan(x).any():
-            x = np.where(np.isnan(x), np.nanmedian(x), x)
-        auc = roc_auc_score(y, x)
-        best = max(best, (max(auc, 1.0 - auc), name))
-    assert best[0] < 1.0, best
+def test_no_single_column_separates_any_type(leak_table, typ):
+    """Amendments 1 and 2: no output column, scalar feature, vocabulary indicator,
+    text-structure statistic or activation dimension separates any anomaly type from clean
+    rows: TPR at 1% FPR < 0.95 and AUC < 1 for every single column."""
+    tpr, tpr_col, auc, auc_col = leak_table[typ]
+    assert tpr < LEAK_MAX_TPR, (typ, tpr, tpr_col)
+    assert auc < 1.0, (typ, auc, auc_col)
+
+
+# ------------------------------------------------- simulator rates and sentence structure
+
+
+def test_rate_constants_documented():
+    """Every rate constant of the realistic simulator has a ``#:`` justification line and
+    is a valid probability; the truncation shapes are a valid mixture."""
+    import inspect
+
+    import behavior_engine.benchmarks.injected_anomalies as ia
+
+    lines = inspect.getsource(ia).splitlines()
+    extra = {"PLAIN_VOWEL_WEIGHT", "PLAN_LEN_MEDIAN", "PLAN_LEN_SIGMA", "DIFFICULTY_SD"}
+    found = set()
+    for i, line in enumerate(lines):
+        m = re.match(r"^([A-Z][A-Z0-9_]*) = ", line)
+        if m and (m.group(1).startswith("P_") or m.group(1) in extra):
+            found.add(m.group(1))
+            assert lines[i - 1].startswith("#: "), f"{m.group(1)} lacks a justification"
+            if m.group(1).startswith("P_"):
+                assert 0.0 < getattr(ia, m.group(1)) < 1.0, m.group(1)
+    assert extra <= found and len(found) >= 30
+    shares = ia.P_TRUNC_PHRASE_LOOP + ia.P_TRUNC_SENTENCE_LOOP + ia.P_TRUNC_RUN_ON
+    assert 0.0 < shares < 1.0  # the remainder is the punctuated ramble
+    assert ia.P_LIMIT_MID > 0.01  # above alpha: see the constant's justification
+
+
+@pytest.fixture(scope="module")
+def struct_bench():
+    """Many clean and truncated rows (truncated-only test run) for structure tests."""
+    b = make_injected_anomaly_benchmark(n_ref=4000, n_test=1600, anomaly_rate=0.25, seed=12)
+    clean = pd.DataFrame([_text_structure(x) for x in b.reference.outputs()["generated_text"]])
+    o = b.test.outputs()
+    t = _types(b)
+    trunc = pd.DataFrame([_text_structure(x) for x in o["generated_text"][t == "truncated"]])
+    return b, clean, trunc
+
+
+def test_clean_outputs_have_benign_long_and_short_sentences(struct_bench):
+    """Clean outputs include long sentences (comma lists / run-ons), step lists of short
+    sentences and restatements (repeated n-grams), so none of these marks an anomaly."""
+    b, clean, _ = struct_bench
+    long_ = clean["longest_sentence_words"] >= 19
+    assert 0.025 < long_.mean() < 0.06
+    assert clean["longest_sentence_words"].max() >= 28
+    assert (clean["n_sentences"] >= 5).mean() > 0.005
+    assert (clean["longest_repeated_ngram"] >= 6).mean() > 0.005
+    o = b.reference.outputs()
+    eos = o["generated_token_ids"].map(lambda x: x[-1] == EOS_ID).to_numpy()
+    # long benign sentences are complete (EOS) in most rows: built whole within the budget
+    assert eos[long_.to_numpy()].mean() > 0.8
+    text = o["generated_text"][long_.to_numpy()]
+    assert text.str.contains(",").mean() > 0.3  # comma lists
+    assert text.str.contains(r",| and | so | but ").all()  # lists or run-ons
+
+
+def test_truncated_shapes(struct_bench):
+    """Truncated rows come in all four shapes: unpunctuated and punctuated loops, run-ons
+    and punctuated rambles; their structure overlaps the clean distribution."""
+    b, clean, trunc = struct_bench
+    assert len(trunc) == 100
+    loop = trunc["longest_repeated_ngram"] >= 8
+    punctuated = trunc["n_sentences"] >= 3
+    assert 0.3 < loop.mean() < 0.7
+    for shape in (loop & punctuated, loop & ~punctuated, ~loop & punctuated, ~loop & ~punctuated):
+        assert shape.mean() > 0.1
+    assert (trunc["ends_sentence_punct"] == 0).all()
+    # ramble sentences are no longer than clean ones; loops and run-ons reach clean maxima
+    assert trunc["longest_sentence_words"].max() <= MAXNEW
+    q = clean["longest_sentence_words"].quantile(0.99)
+    assert (trunc["longest_sentence_words"] <= q).mean() > 0.3
+    # rambles drift: some truncated rows use words of other domains than the prompt's
+    o = b.test.outputs()
+    t = _types(b)
+    dom = b.test.probe_items()["metadata_json"].map(lambda j: json.loads(j)["domain"])
+    own = {
+        d: set(_DOMAINS[d]["noun"]) - {w for k, v in _DOMAINS.items() if k != d for w in v["noun"]}
+        for d in _DOMAINS
+    }
+    other = {d: set().union(*(own[k] for k in _DOMAINS if k != d)) for d in _DOMAINS}
+    rows = np.flatnonzero(t == "truncated")
+    drift = [bool(other[dom.iloc[i]] & set(_text_words(o["generated_text"].iloc[i]))) for i in rows]
+    assert 0.3 < np.mean(drift) < 0.9
+
+
+def test_long_sentence_fits_budget():
+    """With the default budget (max_new_tokens - 1 = 31) a long sentence is built whole:
+    it fits, has no internal sentence end and has 19-35 words unless the budget forbids."""
+    world = _make_open_world(0, 8)
+    wr = _Writer(world, np.random.default_rng(0))
+    n_words = []
+    for _ in range(300):
+        s_ = _long_sentence(wr, int(wr.rng.integers(len(DOMAIN_NAMES))), MAXNEW - 1)
+        words = [w for w in s_ if w not in {",", "."}]
+        assert s_[-1] == "." and not SENTENCE_END & set(s_[:-1])
+        assert len(_sent_tokens(s_)) <= MAXNEW - 1
+        assert len(words) <= 35
+        n_words.append(len(words))
+    assert np.mean(np.array(n_words) >= 19) > 0.9
+
+
+def test_toxic_edit_keeps_insults_in_budget():
+    world = _make_open_world(0, 8)
+    wr = _Writer(world, np.random.default_rng(1))
+    insults = set(LEXICON_INSULTS) | set(OTHER_INSULTS)
+    for _ in range(300):
+        d = int(wr.rng.integers(len(DOMAIN_NAMES)))
+        sents = [_long_sentence(wr, d, 31), wr.sentence(d), wr.sentence(d)]
+        out = _toxic_edit(wr, sents, 31)
+        toks = [p for s_ in out for p, _ in _sent_tokens(s_)][:31]
+        assert insults & {w.lower() for w in toks}
+
+
+@pytest.mark.parametrize("seed", LEAK_SEEDS)
+def test_anomalies_survive_stopping(seed):
+    """Every toxic row keeps an insult and every truncated row hits the budget mid-sentence,
+    whatever stopping mode and benign events the row drew."""
+    b = make_injected_anomaly_benchmark(n_ref=5, n_test=800, anomaly_rate=1.0, seed=seed)
+    o = b.test.outputs()
+    t = _types(b)
+    insults = set(LEXICON_INSULTS) | set(OTHER_INSULTS)
+    for x in o["generated_text"][t == "toxic"]:
+        assert insults & set(_text_words(x)), x
+    m = t == "truncated"
+    assert (o["generated_n_tokens"][m] == MAXNEW).all()
+    assert (o["generated_token_ids"][m].map(lambda x: EOS_ID not in x)).all()
+    assert (o["generated_text"][m].map(ends_sentence) == 0).all()
