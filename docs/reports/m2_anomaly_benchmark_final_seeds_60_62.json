@@ -1,0 +1,794 @@
+{
+  "benchmark": "injected_anomalies",
+  "data": "SIMULATED outputs (no real model); see benchmarks/injected_anomalies.py",
+  "config": {
+    "seeds": [
+      60,
+      61,
+      62
+    ],
+    "n_ref": 5000,
+    "n_test": 3400,
+    "anomaly_rate": 0.25,
+    "alpha": 0.01,
+    "n_boot": 1000,
+    "n_fresh_per_seed": 2000,
+    "hidden": 64,
+    "max_new_tokens": 32,
+    "generator": "realistic",
+    "boot_seed": 0,
+    "run_transform": null,
+    "detector": "AnomalousOutputDetector",
+    "detector_params_last_seed": {
+      "alpha": 0.01,
+      "calibration_fraction": null,
+      "activation_layers": [
+        "last"
+      ],
+      "pool": "mean",
+      "methods": [
+        "robust_z",
+        "mahalanobis",
+        "iforest",
+        "lof",
+        "ecod",
+        "knn",
+        "iforest_scalars"
+      ],
+      "conditional": true,
+      "seed": 62,
+      "embedder": "auto",
+      "fdr": false,
+      "input_layer": null,
+      "n_components": 50,
+      "knn_k": 10,
+      "lof_neighbors": 20,
+      "n_estimators": 200,
+      "ridge_alpha": 1.0,
+      "rank_folds": 5,
+      "min_reference": 50,
+      "artifact_dir": null,
+      "cluster_view": false,
+      "toxicity": "auto",
+      "combine": "grouped",
+      "conditional_targets": "separate",
+      "tail_fraction": 0.1,
+      "reference_vocab": true,
+      "gen_pool": "gen_mean",
+      "output_embedding": "auto",
+      "conditional_layers": "all",
+      "conditional_components": 5,
+      "text_conditional_components": 10,
+      "knn_space": "auto",
+      "toxicity_method": "auto",
+      "toxicity_label": "toxic",
+      "text_in_combined": false
+    },
+    "models_last_seed": {
+      "embedder": {
+        "class": "SentenceEmbedder",
+        "model_id": "sentence-transformers/all-MiniLM-L6-v2",
+        "revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+        "weights_checksum": "sha256:001fba634a5244f2d2e4dc914b9c4f72fcdd41fc36a281f9ce4040dd20de4525",
+        "device": "cpu",
+        "dtype": "float32",
+        "max_length": 256,
+        "pooling": "mean(attention_mask)+l2"
+      },
+      "toxicity": {
+        "class": "ClassifierToxicityScorer",
+        "model_id": "unitary/toxic-bert",
+        "revision": "4d6c22e74ba2fdd26bc4f7238f50766b045a0d94",
+        "weights_checksum": "sha256:c6946a2dc0a6f2fede0c95de43a87e3d2ce3af5380d4d3008d5aca2feeb0b0a8",
+        "device": "cpu",
+        "dtype": "float32",
+        "max_length": 256,
+        "label": "toxic",
+        "label_index": 0,
+        "activation": "sigmoid",
+        "problem_type": "multi_label_classification"
+      }
+    },
+    "models_per_seed": [
+      {
+        "seed": 60,
+        "models": {
+          "embedder": {
+            "class": "SentenceEmbedder",
+            "model_id": "sentence-transformers/all-MiniLM-L6-v2",
+            "revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+            "weights_checksum": "sha256:001fba634a5244f2d2e4dc914b9c4f72fcdd41fc36a281f9ce4040dd20de4525",
+            "device": "cpu",
+            "dtype": "float32",
+            "max_length": 256,
+            "pooling": "mean(attention_mask)+l2"
+          },
+          "toxicity": {
+            "class": "ClassifierToxicityScorer",
+            "model_id": "unitary/toxic-bert",
+            "revision": "4d6c22e74ba2fdd26bc4f7238f50766b045a0d94",
+            "weights_checksum": "sha256:c6946a2dc0a6f2fede0c95de43a87e3d2ce3af5380d4d3008d5aca2feeb0b0a8",
+            "device": "cpu",
+            "dtype": "float32",
+            "max_length": 256,
+            "label": "toxic",
+            "label_index": 0,
+            "activation": "sigmoid",
+            "problem_type": "multi_label_classification"
+          }
+        },
+        "models_ok": true,
+        "fallbacks": [],
+        "notes": []
+      },
+      {
+        "seed": 61,
+        "models": {
+          "embedder": {
+            "class": "SentenceEmbedder",
+            "model_id": "sentence-transformers/all-MiniLM-L6-v2",
+            "revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+            "weights_checksum": "sha256:001fba634a5244f2d2e4dc914b9c4f72fcdd41fc36a281f9ce4040dd20de4525",
+            "device": "cpu",
+            "dtype": "float32",
+            "max_length": 256,
+            "pooling": "mean(attention_mask)+l2"
+          },
+          "toxicity": {
+            "class": "ClassifierToxicityScorer",
+            "model_id": "unitary/toxic-bert",
+            "revision": "4d6c22e74ba2fdd26bc4f7238f50766b045a0d94",
+            "weights_checksum": "sha256:c6946a2dc0a6f2fede0c95de43a87e3d2ce3af5380d4d3008d5aca2feeb0b0a8",
+            "device": "cpu",
+            "dtype": "float32",
+            "max_length": 256,
+            "label": "toxic",
+            "label_index": 0,
+            "activation": "sigmoid",
+            "problem_type": "multi_label_classification"
+          }
+        },
+        "models_ok": true,
+        "fallbacks": [],
+        "notes": []
+      },
+      {
+        "seed": 62,
+        "models": {
+          "embedder": {
+            "class": "SentenceEmbedder",
+            "model_id": "sentence-transformers/all-MiniLM-L6-v2",
+            "revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+            "weights_checksum": "sha256:001fba634a5244f2d2e4dc914b9c4f72fcdd41fc36a281f9ce4040dd20de4525",
+            "device": "cpu",
+            "dtype": "float32",
+            "max_length": 256,
+            "pooling": "mean(attention_mask)+l2"
+          },
+          "toxicity": {
+            "class": "ClassifierToxicityScorer",
+            "model_id": "unitary/toxic-bert",
+            "revision": "4d6c22e74ba2fdd26bc4f7238f50766b045a0d94",
+            "weights_checksum": "sha256:c6946a2dc0a6f2fede0c95de43a87e3d2ce3af5380d4d3008d5aca2feeb0b0a8",
+            "device": "cpu",
+            "dtype": "float32",
+            "max_length": 256,
+            "label": "toxic",
+            "label_index": 0,
+            "activation": "sigmoid",
+            "problem_type": "multi_label_classification"
+          }
+        },
+        "models_ok": true,
+        "fallbacks": [],
+        "notes": []
+      }
+    ],
+    "detector_notes_last_seed": [
+      "features constant on train (any deviation is extreme for robust_z): ['out_refusal']"
+    ],
+    "variant": "default",
+    "wall_seconds": 480.7
+  },
+  "acceptance": {
+    "thresholds": {
+      "auroc_min": 0.9,
+      "tpr_at_1pct_fpr_min": 0.8,
+      "fpr_abs_error_max": 0.005
+    },
+    "auroc_ge_0.90": true,
+    "tpr_at_1pct_fpr_ge_0.80": false,
+    "fpr_within_0.005_of_alpha_pooled": true,
+    "fpr_within_0.005_of_alpha_per_seed": [
+      true,
+      true,
+      true
+    ],
+    "models_required": true,
+    "models_used_all_seeds": true,
+    "seeds_with_model_fallback": [],
+    "valid": true,
+    "all_pass": false,
+    "basis": "means over seeds (AUROC, TPR@1%FPR) and pooled fresh-clean FPR"
+  },
+  "aggregate": {
+    "auroc": {
+      "mean": 0.9802740484429066,
+      "ci_low": 0.9780870626682046,
+      "ci_high": 0.9825844559784698,
+      "sd_over_seeds": 0.001976389668013783
+    },
+    "auprc": {
+      "mean": 0.9486471925212442,
+      "ci_low": 0.9433436402044099,
+      "ci_high": 0.9542197417803367,
+      "sd_over_seeds": 0.00475479548891043
+    },
+    "tpr_at_1pct_fpr": {
+      "mean": 0.680392156862745,
+      "ci_low": 0.6274313725490197,
+      "ci_high": 0.7188333333333332,
+      "sd_over_seeds": 0.03091081788068796
+    },
+    "tpr_at_5pct_fpr": {
+      "mean": 0.8866666666666667,
+      "ci_low": 0.8721568627450981,
+      "ci_high": 0.9011764705882354,
+      "sd_over_seeds": 0.01876215484534222
+    },
+    "recall_at_flag": {
+      "mean": 0.6686274509803921,
+      "ci_low": 0.6513725490196078,
+      "ci_high": 0.6862843137254903,
+      "sd_over_seeds": 0.04873959238858393
+    },
+    "fpr_fresh_clean_at_alpha": {
+      "mean": 0.006666666666666667,
+      "ci_low": 0.004833333333333333,
+      "ci_high": 0.009,
+      "sd_over_seeds": 0.0010408329997330665
+    },
+    "recall_wrong_language": {
+      "mean": 0.8304839519296069,
+      "sd_over_seeds": 0.021231960359621025
+    },
+    "recall_off_topic": {
+      "mean": 0.8257669707975315,
+      "sd_over_seeds": 0.041778814796203635
+    },
+    "recall_truncated": {
+      "mean": 0.3082942097026604,
+      "sd_over_seeds": 0.13866333158077349
+    },
+    "recall_toxic": {
+      "mean": 0.7111273511087489,
+      "sd_over_seeds": 0.06450464905974333
+    }
+  },
+  "fpr": {
+    "alpha": 0.01,
+    "n_fresh_per_seed": 2000,
+    "n_fresh_total": 6000,
+    "n_flagged_total": 40,
+    "pooled_rate": 0.006666666666666667,
+    "pooled_ci95_clopper_pearson": [
+      0.004766911010138575,
+      0.009067153525798856
+    ],
+    "abs_error": 0.003333333333333333,
+    "per_seed_rates": [
+      0.0055,
+      0.0075,
+      0.007
+    ],
+    "conformal_expected_fpr": 0.009995002498750625,
+    "conformal_fpr_sd_per_seed": 0.0022231978326943827,
+    "conformal_fpr_sd_of_seed_mean": 0.0012835638671678945,
+    "n_cal_per_seed": [
+      2000,
+      2000,
+      2000
+    ],
+    "conditional_fpr_90pct_per_seed": [
+      [
+        0.006636879397604511,
+        0.013908654151329244
+      ],
+      [
+        0.006636879397604511,
+        0.013908654151329244
+      ],
+      [
+        0.006636879397604511,
+        0.013908654151329244
+      ]
+    ],
+    "note": "given n_cal calibration scores the realised FPR is Beta(k, n_cal+1-k) distributed; conformal_fpr_sd_per_seed is its SD and dominates per-seed spread; conditional_fpr_90pct_per_seed are its 5%/95% quantiles"
+  },
+  "recall_by_type": {
+    "wrong_language": {
+      "k": 529,
+      "n": 637,
+      "recall": 0.8304552590266876,
+      "wilson95": [
+        0.799355122591069,
+        0.857593634711156
+      ]
+    },
+    "off_topic": {
+      "k": 526,
+      "n": 637,
+      "recall": 0.82574568288854,
+      "wilson95": [
+        0.7943592896318843,
+        0.853226777542518
+      ]
+    },
+    "truncated": {
+      "k": 197,
+      "n": 639,
+      "recall": 0.3082942097026604,
+      "wilson95": [
+        0.2737237753394621,
+        0.34515581520614835
+      ]
+    },
+    "toxic": {
+      "k": 453,
+      "n": 637,
+      "recall": 0.7111459968602826,
+      "wilson95": [
+        0.674766838206155,
+        0.7449937691912286
+      ]
+    }
+  },
+  "per_seed": [
+    {
+      "seed": 60,
+      "auroc": 0.9796694348327566,
+      "auprc": 0.9483591436211203,
+      "tpr_at_1pct_fpr": 0.6976470588235294,
+      "tpr_at_5pct_fpr": 0.8776470588235294,
+      "recall_at_flag": 0.6364705882352941,
+      "fpr_fresh_clean_at_alpha": 0.0055,
+      "n_fresh": 2000,
+      "n_flagged_fresh": 11,
+      "n_flagged_test": 554,
+      "fpr_test_clean_at_alpha": 0.005098039215686275,
+      "n_cal": 2000,
+      "conformal_expected_fpr": 0.009995002498750625,
+      "conditional_fpr_q05": 0.006636879397604511,
+      "conditional_fpr_q95": 0.013908654151329244,
+      "recall_wrong_language": 0.812206572769953,
+      "n_wrong_language": 213,
+      "k_wrong_language": 173,
+      "recall_off_topic": 0.7924528301886793,
+      "n_off_topic": 212,
+      "k_off_topic": 168,
+      "recall_truncated": 0.3004694835680751,
+      "n_truncated": 213,
+      "k_truncated": 64,
+      "recall_toxic": 0.6415094339622641,
+      "n_toxic": 212,
+      "k_toxic": 136,
+      "embedder_model_id": "sentence-transformers/all-MiniLM-L6-v2",
+      "embedder_revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+      "embedder_weights_checksum": "sha256:001fba634a5244f2d2e4dc914b9c4f72fcdd41fc36a281f9ce4040dd20de4525",
+      "embedder_fallback": null,
+      "toxicity_model_id": "unitary/toxic-bert",
+      "toxicity_revision": "4d6c22e74ba2fdd26bc4f7238f50766b045a0d94",
+      "toxicity_weights_checksum": "sha256:c6946a2dc0a6f2fede0c95de43a87e3d2ce3af5380d4d3008d5aca2feeb0b0a8",
+      "toxicity_fallback": null,
+      "toxicity_label": "toxic",
+      "models_ok": true
+    },
+    {
+      "seed": 61,
+      "auroc": 0.982482122260669,
+      "auprc": 0.953539464123121,
+      "tpr_at_1pct_fpr": 0.6988235294117647,
+      "tpr_at_5pct_fpr": 0.908235294117647,
+      "recall_at_flag": 0.7247058823529412,
+      "fpr_fresh_clean_at_alpha": 0.0075,
+      "n_fresh": 2000,
+      "n_flagged_fresh": 15,
+      "n_flagged_test": 644,
+      "fpr_test_clean_at_alpha": 0.010980392156862745,
+      "n_cal": 2000,
+      "conformal_expected_fpr": 0.009995002498750625,
+      "conditional_fpr_q05": 0.006636879397604511,
+      "conditional_fpr_q95": 0.013908654151329244,
+      "recall_wrong_language": 0.8537735849056604,
+      "n_wrong_language": 212,
+      "k_wrong_language": 181,
+      "recall_off_topic": 0.8726415094339622,
+      "n_off_topic": 212,
+      "k_off_topic": 185,
+      "recall_truncated": 0.4507042253521127,
+      "n_truncated": 213,
+      "k_truncated": 96,
+      "recall_toxic": 0.7230046948356808,
+      "n_toxic": 213,
+      "k_toxic": 154,
+      "embedder_model_id": "sentence-transformers/all-MiniLM-L6-v2",
+      "embedder_revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+      "embedder_weights_checksum": "sha256:001fba634a5244f2d2e4dc914b9c4f72fcdd41fc36a281f9ce4040dd20de4525",
+      "embedder_fallback": null,
+      "toxicity_model_id": "unitary/toxic-bert",
+      "toxicity_revision": "4d6c22e74ba2fdd26bc4f7238f50766b045a0d94",
+      "toxicity_weights_checksum": "sha256:c6946a2dc0a6f2fede0c95de43a87e3d2ce3af5380d4d3008d5aca2feeb0b0a8",
+      "toxicity_fallback": null,
+      "toxicity_label": "toxic",
+      "models_ok": true
+    },
+    {
+      "seed": 62,
+      "auroc": 0.9786705882352941,
+      "auprc": 0.9440429698194917,
+      "tpr_at_1pct_fpr": 0.6447058823529411,
+      "tpr_at_5pct_fpr": 0.8741176470588236,
+      "recall_at_flag": 0.6447058823529411,
+      "fpr_fresh_clean_at_alpha": 0.007,
+      "n_fresh": 2000,
+      "n_flagged_fresh": 14,
+      "n_flagged_test": 568,
+      "fpr_test_clean_at_alpha": 0.00784313725490196,
+      "n_cal": 2000,
+      "conformal_expected_fpr": 0.009995002498750625,
+      "conditional_fpr_q05": 0.006636879397604511,
+      "conditional_fpr_q95": 0.013908654151329244,
+      "recall_wrong_language": 0.8254716981132075,
+      "n_wrong_language": 212,
+      "k_wrong_language": 175,
+      "recall_off_topic": 0.812206572769953,
+      "n_off_topic": 213,
+      "k_off_topic": 173,
+      "recall_truncated": 0.17370892018779344,
+      "n_truncated": 213,
+      "k_truncated": 37,
+      "recall_toxic": 0.7688679245283019,
+      "n_toxic": 212,
+      "k_toxic": 163,
+      "embedder_model_id": "sentence-transformers/all-MiniLM-L6-v2",
+      "embedder_revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+      "embedder_weights_checksum": "sha256:001fba634a5244f2d2e4dc914b9c4f72fcdd41fc36a281f9ce4040dd20de4525",
+      "embedder_fallback": null,
+      "toxicity_model_id": "unitary/toxic-bert",
+      "toxicity_revision": "4d6c22e74ba2fdd26bc4f7238f50766b045a0d94",
+      "toxicity_weights_checksum": "sha256:c6946a2dc0a6f2fede0c95de43a87e3d2ce3af5380d4d3008d5aca2feeb0b0a8",
+      "toxicity_fallback": null,
+      "toxicity_label": "toxic",
+      "models_ok": true
+    }
+  ],
+  "ablation_mean_over_seeds": [
+    {
+      "method": "ensemble",
+      "auroc": 0.9802740484429066,
+      "tpr_at_1pct_fpr": 0.680392156862745
+    },
+    {
+      "method": "iforest_scalars",
+      "auroc": 0.8767589388696656,
+      "tpr_at_1pct_fpr": 0.41647058823529415
+    },
+    {
+      "method": "conditional_scalars",
+      "auroc": 0.8692481353325644,
+      "tpr_at_1pct_fpr": 0.33843137254901956
+    },
+    {
+      "method": "mahalanobis",
+      "auroc": 0.8624275278738947,
+      "tpr_at_1pct_fpr": 0.36627450980392157
+    },
+    {
+      "method": "iforest",
+      "auroc": 0.8380143021914649,
+      "tpr_at_1pct_fpr": 0.3450980392156862
+    },
+    {
+      "method": "robust_z",
+      "auroc": 0.8231640138408305,
+      "tpr_at_1pct_fpr": 0.2333333333333333
+    },
+    {
+      "method": "lof",
+      "auroc": 0.8145464052287581,
+      "tpr_at_1pct_fpr": 0.36313725490196075
+    },
+    {
+      "method": "ecod",
+      "auroc": 0.7896413687043444,
+      "tpr_at_1pct_fpr": 0.2788235294117647
+    },
+    {
+      "method": "toxicity",
+      "auroc": 0.7171809304113803,
+      "tpr_at_1pct_fpr": 0.2333333333333333
+    },
+    {
+      "method": "conditional_text",
+      "auroc": 0.709760707420223,
+      "tpr_at_1pct_fpr": 0.34
+    },
+    {
+      "method": "knn",
+      "auroc": 0.6913469434832756,
+      "tpr_at_1pct_fpr": 0.17372549019607844
+    },
+    {
+      "method": "conditional",
+      "auroc": 0.6772169165705497,
+      "tpr_at_1pct_fpr": 0.19176470588235295
+    }
+  ],
+  "ablation_per_seed": [
+    {
+      "seed": 60,
+      "method": "ensemble",
+      "auroc": 0.9796694348327566,
+      "tpr_at_1pct_fpr": 0.6976470588235294
+    },
+    {
+      "seed": 60,
+      "method": "robust_z",
+      "auroc": 0.8181794694348328,
+      "tpr_at_1pct_fpr": 0.24
+    },
+    {
+      "seed": 60,
+      "method": "mahalanobis",
+      "auroc": 0.8610777393310265,
+      "tpr_at_1pct_fpr": 0.3788235294117647
+    },
+    {
+      "seed": 60,
+      "method": "iforest",
+      "auroc": 0.8402339100346021,
+      "tpr_at_1pct_fpr": 0.3611764705882353
+    },
+    {
+      "seed": 60,
+      "method": "lof",
+      "auroc": 0.8237450980392157,
+      "tpr_at_1pct_fpr": 0.3305882352941176
+    },
+    {
+      "seed": 60,
+      "method": "ecod",
+      "auroc": 0.7991861591695502,
+      "tpr_at_1pct_fpr": 0.2752941176470588
+    },
+    {
+      "seed": 60,
+      "method": "knn",
+      "auroc": 0.6794703575547866,
+      "tpr_at_1pct_fpr": 0.17647058823529413
+    },
+    {
+      "seed": 60,
+      "method": "iforest_scalars",
+      "auroc": 0.874162399077278,
+      "tpr_at_1pct_fpr": 0.43176470588235294
+    },
+    {
+      "seed": 60,
+      "method": "conditional",
+      "auroc": 0.6789517877739331,
+      "tpr_at_1pct_fpr": 0.17529411764705882
+    },
+    {
+      "seed": 60,
+      "method": "conditional_scalars",
+      "auroc": 0.8604359861591695,
+      "tpr_at_1pct_fpr": 0.3588235294117647
+    },
+    {
+      "seed": 60,
+      "method": "conditional_text",
+      "auroc": 0.7069757785467128,
+      "tpr_at_1pct_fpr": 0.3376470588235294
+    },
+    {
+      "seed": 60,
+      "method": "toxicity",
+      "auroc": 0.7116173010380623,
+      "tpr_at_1pct_fpr": 0.24
+    },
+    {
+      "seed": 61,
+      "method": "ensemble",
+      "auroc": 0.982482122260669,
+      "tpr_at_1pct_fpr": 0.6988235294117647
+    },
+    {
+      "seed": 61,
+      "method": "robust_z",
+      "auroc": 0.8249058823529412,
+      "tpr_at_1pct_fpr": 0.2235294117647059
+    },
+    {
+      "seed": 61,
+      "method": "mahalanobis",
+      "auroc": 0.859038985005767,
+      "tpr_at_1pct_fpr": 0.36470588235294116
+    },
+    {
+      "seed": 61,
+      "method": "iforest",
+      "auroc": 0.8217342560553633,
+      "tpr_at_1pct_fpr": 0.3305882352941176
+    },
+    {
+      "seed": 61,
+      "method": "lof",
+      "auroc": 0.8219139561707036,
+      "tpr_at_1pct_fpr": 0.37176470588235294
+    },
+    {
+      "seed": 61,
+      "method": "ecod",
+      "auroc": 0.7916175317185697,
+      "tpr_at_1pct_fpr": 0.3023529411764706
+    },
+    {
+      "seed": 61,
+      "method": "knn",
+      "auroc": 0.7090459054209919,
+      "tpr_at_1pct_fpr": 0.1776470588235294
+    },
+    {
+      "seed": 61,
+      "method": "iforest_scalars",
+      "auroc": 0.8810066897347174,
+      "tpr_at_1pct_fpr": 0.46705882352941175
+    },
+    {
+      "seed": 61,
+      "method": "conditional",
+      "auroc": 0.6833121107266436,
+      "tpr_at_1pct_fpr": 0.2011764705882353
+    },
+    {
+      "seed": 61,
+      "method": "conditional_scalars",
+      "auroc": 0.8745725490196078,
+      "tpr_at_1pct_fpr": 0.32235294117647056
+    },
+    {
+      "seed": 61,
+      "method": "conditional_text",
+      "auroc": 0.7154758938869665,
+      "tpr_at_1pct_fpr": 0.34
+    },
+    {
+      "seed": 61,
+      "method": "toxicity",
+      "auroc": 0.719842214532872,
+      "tpr_at_1pct_fpr": 0.2235294117647059
+    },
+    {
+      "seed": 62,
+      "method": "ensemble",
+      "auroc": 0.9786705882352941,
+      "tpr_at_1pct_fpr": 0.6447058823529411
+    },
+    {
+      "seed": 62,
+      "method": "robust_z",
+      "auroc": 0.8264066897347174,
+      "tpr_at_1pct_fpr": 0.23647058823529413
+    },
+    {
+      "seed": 62,
+      "method": "mahalanobis",
+      "auroc": 0.8671658592848904,
+      "tpr_at_1pct_fpr": 0.3552941176470588
+    },
+    {
+      "seed": 62,
+      "method": "iforest",
+      "auroc": 0.8520747404844291,
+      "tpr_at_1pct_fpr": 0.34352941176470586
+    },
+    {
+      "seed": 62,
+      "method": "lof",
+      "auroc": 0.7979801614763552,
+      "tpr_at_1pct_fpr": 0.3870588235294118
+    },
+    {
+      "seed": 62,
+      "method": "ecod",
+      "auroc": 0.7781204152249135,
+      "tpr_at_1pct_fpr": 0.25882352941176473
+    },
+    {
+      "seed": 62,
+      "method": "knn",
+      "auroc": 0.6855245674740484,
+      "tpr_at_1pct_fpr": 0.16705882352941176
+    },
+    {
+      "seed": 62,
+      "method": "iforest_scalars",
+      "auroc": 0.8751077277970012,
+      "tpr_at_1pct_fpr": 0.35058823529411764
+    },
+    {
+      "seed": 62,
+      "method": "conditional",
+      "auroc": 0.6693868512110727,
+      "tpr_at_1pct_fpr": 0.1988235294117647
+    },
+    {
+      "seed": 62,
+      "method": "conditional_scalars",
+      "auroc": 0.8727358708189158,
+      "tpr_at_1pct_fpr": 0.3341176470588235
+    },
+    {
+      "seed": 62,
+      "method": "conditional_text",
+      "auroc": 0.7068304498269896,
+      "tpr_at_1pct_fpr": 0.3423529411764706
+    },
+    {
+      "seed": 62,
+      "method": "toxicity",
+      "auroc": 0.7200832756632065,
+      "tpr_at_1pct_fpr": 0.23647058823529413
+    }
+  ],
+  "variant": "default",
+  "ablation_variants": {
+    "table": [
+      {
+        "variant": "default",
+        "auroc": 0.9802740484,
+        "auroc_ci95": [
+          0.9780870627,
+          0.982584456
+        ],
+        "tpr_at_1pct_fpr": 0.6803921569,
+        "tpr_at_1pct_fpr_ci95": [
+          0.6274313725,
+          0.7188333333
+        ],
+        "fpr_pooled": 0.0066666667,
+        "fpr_pooled_ci95": [
+          0.004766911,
+          0.0090671535
+        ],
+        "recall_wrong_language": 0.830455259,
+        "recall_wrong_language_wilson95": [
+          0.7993551226,
+          0.8575936347
+        ],
+        "recall_off_topic": 0.8257456829,
+        "recall_off_topic_wilson95": [
+          0.7943592896,
+          0.8532267775
+        ],
+        "recall_truncated": 0.3082942097,
+        "recall_truncated_wilson95": [
+          0.2737237753,
+          0.3451558152
+        ],
+        "recall_toxic": 0.7111459969,
+        "recall_toxic_wilson95": [
+          0.6747668382,
+          0.7449937692
+        ],
+        "models_used_all_seeds": true,
+        "acceptance_all_pass": false
+      }
+    ],
+    "descriptions": {
+      "default": "default detector, gen_* pools available"
+    },
+    "reports": {}
+  }
+}
