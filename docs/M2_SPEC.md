@@ -138,3 +138,19 @@ wrong-language rows. Decisions:
 5. **Re-run acceptance** on seeds never used for tuning (20, 21, 22), with and without the
    reference-vocabulary features, and report both honestly. Acceptance is claimed only for the
    default configuration on those seeds and is labelled "simulated outputs".
+
+## Amendment 2 (2026-12-14): pretrained text models and how acceptance is measured
+
+1. **Models.** Hugging Face is reachable. The detector may use two pretrained models, pinned by
+   revision and identified by weights checksum: `sentence-transformers/all-MiniLM-L6-v2` (rev
+   1110a243fdf4706b3f48f1d95db1a4f5529b4d41) and `unitary/toxic-bert` (rev
+   4d6c22e74ba2fdd26bc4f7238f50766b045a0d94). With `embedder="auto"`/`toxicity="auto"` they are
+   downloaded at `fit` unless `HF_HUB_OFFLINE=1`; fallback is always noted. A benchmark claims
+   acceptance only if every seed ran with the models (no fallback).
+2. **Simulator leak test.** No single column, scalar feature, activation dimension or text-structure
+   statistic (longest sentence, sentence count, punctuation density, longest repeated n-gram,
+   OOV indicator) may reach TPR >= 0.95 at 1% FPR for any anomaly type vs clean.
+3. **Measuring recall.** TPR at 1% FPR is judged on >= 500 anomalies per type pooled over >= 3
+   unseen seeds (a high anomaly rate is fine: TPR at fixed FPR does not depend on prevalence), and
+   the CI lower bound is reported. FPR control is judged on 2%-rate runs with large fresh clean
+   sets, pooled. Tuning happens only on seeds 100-102.
