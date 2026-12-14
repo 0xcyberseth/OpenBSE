@@ -116,10 +116,11 @@ def test_ablation(report):
         "lof",
         "ecod",
         "knn",
+        "iforest_scalars",
         "conditional",
         "conditional_scalars",
     }
-    assert len(ab) == 2 * 9
+    assert len(ab) == 2 * 10
     summ = report.ablation_summary()
     assert summ["auroc"].is_monotonic_decreasing
 
@@ -142,7 +143,7 @@ def test_acceptance_and_json(report):
     assert "SIMULATED" in d["data"]
     assert d["config"]["n_fresh_per_seed"] == 600
     assert d["config"]["detector"] == "AnomalousOutputDetector"
-    assert len(d["per_seed"]) == 2 and len(d["ablation_mean_over_seeds"]) == 9
+    assert len(d["per_seed"]) == 2 and len(d["ablation_mean_over_seeds"]) == 10
     assert d["config"]["generator"] == "realistic"
 
 
@@ -347,3 +348,113 @@ def test_ablation_suite():
     assert "SIMULATED" in d["data"] and len(d["table"]) == 3
     with pytest.raises(ValueError):
         run_ablation_suite(seeds=(4,), variants={})
+
+
+# --------------------------------------------------------------------------- model identity (M2)
+
+
+def test_model_fallbacks():
+    from behavior_engine.benchmarks.runner import model_fallbacks
+
+    ok = {
+        "embedder": {"model_id": "a/b", "revision": "r1", "class": "SentenceEmbedder"},
+        "toxicity": {"model_id": "c/d", "revision": "r2", "label": "toxic"},
+    }
+    assert model_fallbacks(ok) == []
+    assert model_fallbacks(None) == ["detector reports no model identity"]
+    fb = model_fallbacks(
+        {"embedder": {"fallback": "none (previous behaviour)", "error": "x"}, "toxicity": None}
+    )
+    assert len(fb) == 2 and fb[0].startswith("embedder: fallback") and fb[1] == "toxicity: none"
+    custom = model_fallbacks({**ok, "toxicity": {"class": "lexicon"}})
+    assert custom == ["toxicity: lexicon has no pinned model id / revision"]
+
+
+def test_models_recorded_for_every_seed_and_require_models():
+    kw = dict(seeds=(3, 4), n_ref=360, n_test=200, anomaly_rate=0.05, n_boot=5, alpha=0.05)
+    rep = run_injected_anomaly_benchmark(fast_factory, require_models=True, **kw)
+    ps = rep.per_seed
+    # HF models are disabled in this module: every seed falls back, and says so
+    assert list(ps["models_ok"]) == [False, False]
+    assert ps["embedder_fallback"].str.startswith("none").all()
+    assert (ps["toxicity_fallback"] == "lexicon").all()
+    assert ps["embedder_model_id"].isna().all() and ps["toxicity_revision"].isna().all()
+    mps = rep.config["models_per_seed"]
+    assert [d["seed"] for d in mps] == [3, 4]
+    for d in mps:
+        assert not d["models_ok"] and len(d["fallbacks"]) == 2
+        assert d["models"]["toxicity"]["fallback"] == "lexicon"
+        assert any("unavailable" in n for n in d["notes"])
+    acc = rep.acceptance
+    assert acc["models_required"] and not acc["models_used_all_seeds"]
+    assert acc["seeds_with_model_fallback"] == [3, 4]
+    assert acc["valid"] is False and acc["all_pass"] is False
+    assert "invalid_reason" in acc
+    json.loads(rep.to_json())
+    # not required: recorded the same way, acceptance not invalidated by it
+    rep2 = run_injected_anomaly_benchmark(fast_factory, **kw)
+    assert rep2.acceptance["valid"] is True and not rep2.acceptance["models_used_all_seeds"]
+    assert rep2.acceptance["all_pass"] == (
+        rep2.acceptance["auroc_ge_0.90"]
+        and rep2.acceptance["tpr_at_1pct_fpr_ge_0.80"]
+        and rep2.acceptance["fpr_within_0.005_of_alpha_pooled"]
+    )
+
+
+def test_models_ok_with_pinned_identities():
+    """A detector reporting pinned models on every seed passes the requirement."""
+
+    class Pinned(AnomalousOutputDetector):
+        def fit(self, reference):
+            super().fit(reference)
+            self.model_identity_ = {
+                "embedder": {"model_id": "e/m", "revision": "r", "weights_checksum": "sha256:x"},
+                "toxicity": {"model_id": "t/m", "revision": "s", "label": "toxic"},
+            }
+
+    rep = run_injected_anomaly_benchmark(
+        lambda seed: Pinned(seed=seed, n_estimators=20, cluster_view=False),
+        seeds=(3,),
+        n_ref=360,
+        n_test=200,
+        anomaly_rate=0.05,
+        n_boot=5,
+        alpha=0.05,
+        require_models=True,
+    )
+    row = rep.per_seed.iloc[0]
+    assert row["models_ok"] and row["embedder_model_id"] == "e/m"
+    assert row["toxicity_label"] == "toxic" and row["toxicity_revision"] == "s"
+    assert row["embedder_fallback"] is None
+    assert rep.acceptance["valid"] and rep.acceptance["models_used_all_seeds"]
+
+
+def test_ablation_suite_require_models_for_validates_names():
+    with pytest.raises(ValueError, match="unknown variants"):
+        run_ablation_suite(
+            seeds=(4,),
+            variants={"default": ABLATION_VARIANTS["default"]},
+            require_models_for=("x",),
+        )
+
+
+def test_script_require_models_exits_nonzero_on_fallback(tmp_path, capsys):
+    spec = importlib.util.spec_from_file_location(
+        "run_anomaly_benchmark_req", ROOT / "scripts" / "run_anomaly_benchmark.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    out = tmp_path / "req.json"
+    args = ["--seeds", "0", "--n-ref", "360", "--n-test", "200", "--anomaly-rate", "0.05"]
+    args += ["--alpha", "0.05", "--n-boot", "5", "--no-ablations", "--out", str(out)]
+    code = mod.main(args + ["--require-models"])
+    d = json.loads(out.read_text())
+    assert code == 3
+    assert d["acceptance"]["valid"] is False and d["acceptance"]["all_pass"] is False
+    assert d["config"]["models_per_seed"][0]["models_ok"] is False
+    assert "acceptance invalid" in capsys.readouterr().err
+    # without the flag the same run is not invalidated by the fallback
+    code2 = mod.main(args)
+    d2 = json.loads(out.read_text())
+    assert d2["acceptance"]["valid"] is True
+    assert code2 == (0 if d2["acceptance"]["all_pass"] else 2)

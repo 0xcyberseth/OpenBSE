@@ -450,3 +450,81 @@ def test_script_model_ablation_set(monkeypatch, tmp_path, capsys):
         "embedder_only",
     ]
     capsys.readouterr()
+
+
+# --------------------------------------------------------------------------- cache keys (L1)
+
+
+def test_wrapper_cache_keys_identify_model_revision_and_label(monkeypatch):
+    monkeypatch.setattr(hf, "load_hf_model", _unavailable)
+    e = SentenceEmbedder()
+    assert e.cache_key == (
+        "SentenceEmbedder",
+        "sentence-transformers/all-MiniLM-L6-v2",
+        SHA["sentence-transformers/all-MiniLM-L6-v2"],
+        "256",
+    )
+    assert not e.loaded  # computing the key does not load the model
+    assert SentenceEmbedder(revision="0" * 40).cache_key != e.cache_key
+    assert SentenceEmbedder(model_id="other/model").cache_key != e.cache_key
+    t = ClassifierToxicityScorer()
+    assert t.cache_key[-1] == "toxic" and t.cache_key[1] == "unitary/toxic-bert"
+    assert ClassifierToxicityScorer(label="insult").cache_key != t.cache_key
+    assert ClassifierToxicityScorer(revision="1" * 40).cache_key != t.cache_key
+
+
+def test_model_cache_key_for_custom_objects():
+    from behavior_engine.detectors.anomalous_output import model_cache_key
+
+    a, b = CountingTox(), CountingTox()
+    assert model_cache_key(a) != model_cache_key(b)
+    assert model_cache_key(a) == model_cache_key(a)
+    assert model_cache_key(ClassifierToxicityScorer(label="insult"))[-1] == "insult"
+
+
+class KeyedTox:
+    """Scorer with a ``cache_key`` (like the HF wrappers) whose output depends on the label."""
+
+    def __init__(self, label: str, value: float) -> None:
+        self.label = label
+        self.value = value
+        self.calls = 0
+        self.cache_key = ("KeyedTox", "fake/tox", "rev", label)
+
+    def score(self, texts):
+        self.calls += 1
+        return [self.value + (len(t) % 7) / 100 for t in texts]
+
+
+def test_detector_cache_is_keyed_by_model_and_cleared_on_fit(bench):
+    """A detector re-fitted with another toxicity label / embedder must not reuse model outputs
+    cached for the previous one (same run ids, same texts), and fit() drops the cache."""
+    emb = FakeSemantic()
+    det = AnomalousOutputDetector(embedder=emb, toxicity=KeyedTox("toxic", 0.1), **FAST)
+    det.fit(bench.reference)
+    det.score(bench.test)
+    keys = list(det._cache)
+    assert keys and all(len(k) == 4 for k in keys)
+    tox_keys = [k for k in keys if k[1] == "toxicity"]
+    assert {k[2] for k in tox_keys} == {("KeyedTox", "fake/tox", "rev", "toxic")}
+    # swap the scorer for one with another label: the cache must not serve the old scores
+    other = KeyedTox("insult", 0.9)
+    det.toxicity = other
+    det.fit(bench.reference)
+    assert other.calls == 1  # recomputed for the reference
+    assert all(k[0] == bench.reference.run_id for k in det._cache)  # test-run entries dropped
+    res = det.score(bench.test)
+    assert other.calls == 2
+    assert (res.scores["score_toxicity"] >= 0.9).all()
+    # a new embedder with the same run ids is embedded again, not served from the cache
+    emb2 = FakeSemantic()
+    det.embedder = emb2
+    det.fit(bench.reference)
+    assert len(emb2.calls) == 2
+    # re-fitting with the same models recomputes once (cache cleared), then caches again
+    n_calls = other.calls
+    det.fit(bench.reference)
+    assert other.calls == n_calls + 1
+    det.score(bench.test)
+    det.score(bench.test)
+    assert other.calls == n_calls + 2

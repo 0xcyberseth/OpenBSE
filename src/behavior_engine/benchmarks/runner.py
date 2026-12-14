@@ -36,6 +36,12 @@ Statistical choices (documented)
   type) with a Wilson 95% interval (``recall_by_type``).
 * Acceptance (docs/M2_SPEC.md): mean AUROC >= 0.90, mean TPR at 1% FPR >= 0.80, and
   ``|pooled fresh FPR - alpha| <= 0.005``.
+* Model identity (docs/M2_SPEC.md, Amendment 2): for *every* seed the report records the
+  sentence embedder and toxicity model in use (model id, revision, toxicity label, weights
+  checksum) or the fallback taken (``per_seed`` columns ``embedder_*`` / ``toxicity_*`` /
+  ``models_ok`` and ``config["models_per_seed"]``). ``acceptance["models_used_all_seeds"]``
+  says whether every seed ran with both models; with ``require_models=True`` a fallback on
+  any seed makes the run invalid (``acceptance["valid"] = False``, ``all_pass = False``).
 * Ablations (:func:`run_ablation_suite`): the same seeds and simulated runs for several
   detector / data variants (default; no reference-vocabulary features; no ``gen_*`` pools,
   i.e. prompt-only activations + text embedder for the output side). Generated benchmarks are
@@ -72,6 +78,7 @@ __all__ = [
     "Variant",
     "clopper_pearson",
     "make_fresh_clean",
+    "model_fallbacks",
     "run_ablation_suite",
     "run_injected_anomaly_benchmark",
     "strip_generated_pools",
@@ -214,6 +221,46 @@ def make_fresh_clean(
     return b.fresh_clean
 
 
+def model_fallbacks(identity: dict[str, Any] | None) -> list[str]:
+    """Problems that make a seed's text models not count as "ran with the models".
+
+    ``identity`` is a detector's ``model_identity_`` (``{"embedder": ..., "toxicity": ...}``).
+    An entry counts as a model only if it is a dict with ``model_id`` and ``revision`` and no
+    ``fallback`` key. Returns one message per problem (empty list = both models in use).
+    """
+    if not isinstance(identity, dict):
+        return ["detector reports no model identity"]
+    problems = []
+    for role in ("embedder", "toxicity"):
+        ent = identity.get(role)
+        if not isinstance(ent, dict):
+            problems.append(f"{role}: none")
+        elif "fallback" in ent:
+            problems.append(f"{role}: fallback to {ent['fallback']} ({ent.get('error', '')})")
+        elif not ent.get("model_id") or not ent.get("revision"):
+            problems.append(f"{role}: {ent.get('class', '?')} has no pinned model id / revision")
+    return problems
+
+
+def _model_columns(identity: dict[str, Any] | None) -> dict[str, Any]:
+    """Flat per-seed columns describing the text models of one seed."""
+    ident = identity if isinstance(identity, dict) else {}
+    row: dict[str, Any] = {}
+    for role in ("embedder", "toxicity"):
+        ent = ident.get(role)
+        ent = ent if isinstance(ent, dict) else {}
+        row[f"{role}_model_id"] = ent.get("model_id")
+        row[f"{role}_revision"] = ent.get("revision")
+        row[f"{role}_weights_checksum"] = ent.get("weights_checksum")
+        row[f"{role}_fallback"] = ent.get("fallback") or (
+            None if ent.get("model_id") else (ent.get("class") or "none")
+        )
+    tox = ident.get("toxicity")
+    row["toxicity_label"] = tox.get("label") if isinstance(tox, dict) else None
+    row["models_ok"] = not model_fallbacks(identity)
+    return row
+
+
 def _default_factory() -> Detector:
     from ..detectors.anomalous_output import AnomalousOutputDetector
 
@@ -335,6 +382,7 @@ def run_injected_anomaly_benchmark(
     boot_seed: int = 0,
     run_transform: Callable[[RunHandle], RunHandle] | None = None,
     legacy: bool = False,
+    require_models: bool = False,
 ) -> BenchmarkReport:
     """Run the simulated injected-anomaly benchmark over ``seeds`` (see module docstring).
 
@@ -354,6 +402,9 @@ def run_injected_anomaly_benchmark(
     run_transform : optional map applied to the reference, test and fresh runs before the
         detector sees them (e.g. :func:`strip_generated_pools`); it must keep ``input_id``.
     legacy : use the legacy (closed-vocabulary, NOT realistic) generator; regression only.
+    require_models : if True, the run is valid only if every seed ran with both pinned text
+        models (:func:`model_fallbacks` empty); otherwise ``acceptance["valid"]`` and
+        ``acceptance["all_pass"]`` are False. The models of every seed are recorded either way.
     """
     if not seeds:
         raise ValueError("seeds must not be empty")
@@ -373,6 +424,7 @@ def run_injected_anomaly_benchmark(
     boot: dict[str, list[np.ndarray]] = {}
     pooled_flags = 0
     pooled_n = 0
+    models_per_seed: list[dict[str, Any]] = []
     for seed in seeds:
         bench = _get_benchmark(
             n_ref=n_ref,
@@ -413,6 +465,16 @@ def run_injected_anomaly_benchmark(
         flag = p <= alpha
         flag_f = res_f["p_value"].to_numpy(dtype=float) <= alpha
 
+        fallbacks = model_fallbacks(model_identity)
+        models_per_seed.append(
+            {
+                "seed": int(seed),
+                "models": _jsonable(model_identity),
+                "models_ok": not fallbacks,
+                "fallbacks": fallbacks,
+                "notes": [n for n in notes_last if "'auto'" in n],
+            }
+        )
         row: dict[str, Any] = {"seed": int(seed)}
         for name, fn in _CURVE_METRICS.items():
             row[name] = float(fn(y, s))
@@ -441,6 +503,7 @@ def run_injected_anomaly_benchmark(
             row[f"recall_{t}"] = float(flag[m].mean()) if m.any() else float("nan")
             row[f"n_{t}"] = int(m.sum())
             row[f"k_{t}"] = int(flag[m].sum())
+        row.update(_model_columns(model_identity))
         rows.append(row)
         pooled_flags += int(flag_f.sum())
         pooled_n += int(flag_f.size)
@@ -537,15 +600,27 @@ def run_injected_anomaly_benchmark(
         abs(r - alpha) <= ACCEPTANCE["fpr_abs_error_max"]
         for r in per_seed["fpr_fresh_clean_at_alpha"]
     ]
+    models_ok = all(d["models_ok"] for d in models_per_seed)
+    valid = models_ok or not require_models
     acceptance = {
         "thresholds": dict(ACCEPTANCE),
         "auroc_ge_0.90": bool(acc_auroc),
         "tpr_at_1pct_fpr_ge_0.80": bool(acc_tpr),
         "fpr_within_0.005_of_alpha_pooled": bool(acc_fpr),
         "fpr_within_0.005_of_alpha_per_seed": per_seed_fpr_ok,
-        "all_pass": bool(acc_auroc and acc_tpr and acc_fpr),
+        "models_required": bool(require_models),
+        "models_used_all_seeds": bool(models_ok),
+        "seeds_with_model_fallback": [d["seed"] for d in models_per_seed if not d["models_ok"]],
+        "valid": bool(valid),
+        "all_pass": bool(acc_auroc and acc_tpr and acc_fpr and valid),
         "basis": "means over seeds (AUROC, TPR@1%FPR) and pooled fresh-clean FPR",
     }
+    if not valid:
+        acceptance["invalid_reason"] = (
+            "require_models: seeds "
+            f"{acceptance['seeds_with_model_fallback']} did not run with both pinned text "
+            "models (see config.models_per_seed); acceptance cannot be claimed"
+        )
     ablation = pd.DataFrame(abl_rows, columns=["seed", "method", "auroc", "tpr_at_1pct_fpr"])
     config = {
         "seeds": [int(s) for s in seeds],
@@ -563,6 +638,7 @@ def run_injected_anomaly_benchmark(
         "detector": type(det).__name__,
         "detector_params_last_seed": _detector_params(det),
         "models_last_seed": model_identity,
+        "models_per_seed": models_per_seed,
         "detector_notes_last_seed": notes_last,
     }
     return BenchmarkReport(per_seed, aggregate, fpr, ablation, acceptance, config, recall_by_type)
@@ -669,6 +745,7 @@ def _table_row(name: str, rep: BenchmarkReport) -> dict[str, Any]:
     for t, d in rep.recall_by_type.items():
         row[f"recall_{t}"] = d["recall"]
         row[f"recall_{t}_wilson95"] = d["wilson95"]
+    row["models_used_all_seeds"] = rep.acceptance["models_used_all_seeds"]
     row["acceptance_all_pass"] = rep.acceptance["all_pass"]
     return row
 
@@ -677,6 +754,7 @@ def run_ablation_suite(
     seeds: Sequence[int] = (0, 1, 2),
     variants: dict[str, Variant] | None = None,
     detector_kwargs: dict[str, Any] | None = None,
+    require_models_for: Sequence[str] = (),
     **benchmark_kwargs: Any,
 ) -> AblationReport:
     """Run :func:`run_injected_anomaly_benchmark` for every variant on the same seeds.
@@ -684,12 +762,17 @@ def run_ablation_suite(
     Each variant's detector is ``AnomalousOutputDetector(seed=seed, **detector_kwargs,
     **variant.detector_kwargs)``; ``benchmark_kwargs`` go to the benchmark (``n_ref``,
     ``n_test``, ``alpha``, ...). The simulated runs are generated once per seed (cached).
+    Variants named in ``require_models_for`` run with ``require_models=True`` (ablations that
+    switch the models off on purpose should not be listed).
     """
     from ..detectors.anomalous_output import AnomalousOutputDetector
 
     variants = dict(ABLATION_VARIANTS if variants is None else variants)
     if not variants:
         raise ValueError("variants must not be empty")
+    unknown = [v for v in require_models_for if v not in variants]
+    if unknown:
+        raise ValueError(f"require_models_for names unknown variants {unknown}")
     base = dict(detector_kwargs or {})
     reports: dict[str, BenchmarkReport] = {}
     for name, var in variants.items():
@@ -699,7 +782,11 @@ def run_ablation_suite(
             return AnomalousOutputDetector(seed=seed, **kw)
 
         reports[name] = run_injected_anomaly_benchmark(
-            factory, seeds=seeds, run_transform=var.run_transform, **benchmark_kwargs
+            factory,
+            seeds=seeds,
+            run_transform=var.run_transform,
+            require_models=name in require_models_for,
+            **benchmark_kwargs,
         )
         reports[name].config["variant"] = name
     table = pd.DataFrame([_table_row(k, r) for k, r in reports.items()])

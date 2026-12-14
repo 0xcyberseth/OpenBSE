@@ -7,8 +7,15 @@ reference-vocabulary features; no ``gen_*`` pools) on the same seeds; ``--ablati
 runs ``benchmarks.runner.MODEL_ABLATION_VARIANTS`` instead (Hugging Face models off, toxicity
 model only, sentence embedder only); ``--no-ablations`` runs the default configuration only.
 The default detector loads the pinned Hugging Face models when it can (``HF_HUB_OFFLINE=0``
-allows downloads) and otherwise falls back with a note in ``config.detector_notes_last_seed``. Exit code 0 if every acceptance criterion passes for the
-*default* configuration, 2 otherwise (acceptance is never claimed for an ablation).
+allows downloads) and otherwise falls back with a note; the models used (id, revision,
+toxicity label, weights checksum) or the fallback taken are recorded for *every* seed
+(``config.models_per_seed``, ``per_seed`` columns ``embedder_*`` / ``toxicity_*``).
+
+Exit codes: 0 if every acceptance criterion passes for the *default* configuration, 2
+otherwise (acceptance is never claimed for an ablation). With ``--require-models`` the default
+configuration (the main variant of the run) must run with both pinned models on every seed (docs/M2_SPEC.md, Amendment 2):
+if any seed fell back (HashingEmbedder / gen_* activations, lexicon toxicity) the report is
+written with ``acceptance.valid = false`` and the exit code is 3.
 
 Example::
 
@@ -50,6 +57,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="ablation variants: 'amendment1' (no reference vocab, no gen_* pools) or "
         "'models' (HF models off, toxicity model only, embedder only)",
     )
+    ap.add_argument(
+        "--require-models",
+        action="store_true",
+        help="the default configuration must use the pinned sentence embedder and toxicity "
+        "model on every seed; any fallback marks acceptance invalid and exits with code 3",
+    )
     ap.add_argument("--out", type=Path, default=Path("anomaly_benchmark.json"))
     return ap.parse_args(argv)
 
@@ -78,6 +91,7 @@ def main(argv: list[str] | None = None) -> int:
         alpha=args.alpha,
         n_boot=args.n_boot,
         n_fresh=args.n_fresh,
+        require_models_for=(next(iter(variants)),) if args.require_models else (),
     )
     main_name = next(iter(variants))
     main_report = suite.reports[main_name]
@@ -94,6 +108,13 @@ def main(argv: list[str] | None = None) -> int:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(text + "\n", encoding="utf-8")
     print(f"wrote {args.out}", file=sys.stderr)
+    if args.require_models and not main_report.acceptance["models_used_all_seeds"]:
+        print(
+            "--require-models: model fallback on seeds "
+            f"{main_report.acceptance['seeds_with_model_fallback']}; acceptance invalid",
+            file=sys.stderr,
+        )
+        return 3
     if main_name != "default":
         return 2
     return 0 if main_report.acceptance["all_pass"] else 2

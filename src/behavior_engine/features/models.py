@@ -157,6 +157,14 @@ class _HFWrapper:
         """Whether the model has been loaded."""
         return self._model is not None
 
+    @property
+    def cache_key(self) -> tuple[str, ...]:
+        """Hashable key of everything that determines this wrapper's outputs (class,
+        ``model_id``, ``revision``, ``max_length``); callers caching outputs per text must
+        include it so that a different model / revision is never served stale results.
+        Does not load the model."""
+        return (type(self).__name__, self.model_id, self.revision, str(self.max_length))
+
     def _base_identity(self) -> dict[str, Any]:
         self.load()
         return {
@@ -264,6 +272,11 @@ class ClassifierToxicityScorer(_HFWrapper):
     ) -> None:
         super().__init__(model_id, revision, device, batch_size, max_length)
         self.label = label
+
+    @property
+    def cache_key(self) -> tuple[str, ...]:
+        """As :attr:`_HFWrapper.cache_key` plus the scored ``label``."""
+        return (*super().cache_key, self.label)
 
     def _label_index(self) -> int:
         self.load()

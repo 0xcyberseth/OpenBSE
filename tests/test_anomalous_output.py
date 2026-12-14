@@ -21,6 +21,7 @@ from behavior_engine.detectors import AnomalousOutputDetector
 from behavior_engine.detectors.anomalous_output import (
     DEFAULT_METHODS,
     ECOD,
+    METHOD_FAMILIES,
     REFERENCE_TEXT_FEATURES,
     _vocab_features,
     _words,
@@ -499,7 +500,14 @@ def test_without_activations(bench):
     assert set(det.methods_used_) == {"robust_z", "mahalanobis", "iforest", "lof", "ecod"}
     res = det.score(test)
     assert any("skipped" in n for n in res.summary["notes"])
-    assert res.summary["methods_skipped"].keys() == {"knn", "conditional", "conditional_scalars"}
+    # no generated text and no other output-side scalar: nothing for iforest_scalars either
+    assert res.summary["methods_skipped"].keys() == {
+        "knn",
+        "conditional",
+        "conditional_scalars",
+        "iforest_scalars",
+    }
+    assert "output-side scalar" in res.summary["methods_skipped"]["iforest_scalars"]
     assert all(len(x) == 3 for x in res.scores["nearest_clean"])  # in scalar space
     assert det.requires == {"outputs", "reference_run"}
 
@@ -773,13 +781,90 @@ def test_reference_text_features(bench):
     assert "out_foreign_script_ratio" in top0
 
 
-def test_tippett_combine_is_max_neglog_tail_p(fitted):
-    det, res, _ = fitted
-    assert det.combine == "tippett"
+def test_tippett_combine_is_max_neglog_tail_p(bench):
+    det = AnomalousOutputDetector(combine="tippett", **FAST)
+    det.fit(bench.reference)
+    res = det.score(bench.test)
     ms = res.scores[[f"score_{m}" for m in det.methods_used_]].set_axis(det.methods_used_, axis=1)
     p = det.method_tail_p(ms).to_numpy()
     np.testing.assert_allclose(res.scores["score"], (-np.log(p)).max(axis=1))
     assert "conditional_scalars" in det.methods_used_
+    assert det.families_ == {} and "top_family" not in res.scores.columns
+    assert res.summary["combine"] == "tippett" and res.summary["families"] == {}
+
+
+def test_grouped_combine_is_default_and_recalibrates_families(fitted):
+    """Default combine="grouped": Tippett over method families, each family statistic
+    (Tippett or Fisher of its members' tail probabilities) turned into a tail probability
+    against its out-of-fold train distribution."""
+    det, res, _ = fitted
+    assert det.combine == "grouped"
+    used = det.methods_used_
+    assert "iforest_scalars" in used
+    # every used method is in exactly one family; families follow METHOD_FAMILIES
+    members = [m for ms, _ in det.families_.values() for m in ms]
+    assert sorted(members) == sorted(used)
+    for name, (ms, rule) in det.families_.items():
+        ref_members, ref_rule = METHOD_FAMILIES[name]
+        assert set(ms) <= set(ref_members) and rule == ref_rule
+    assert det.families_["form"] == (["iforest_scalars"], "tippett")
+    assert det.families_["density"][1] == "fisher"
+    assert res.summary["families"]["form"] == {"methods": ["iforest_scalars"], "rule": "tippett"}
+    assert res.summary["combine"] == "grouped"
+    # recompute the score by hand from the per-method scores
+    ms = res.scores[[f"score_{m}" for m in used]].set_axis(used, axis=1)
+    tp = det.method_tail_p(ms)
+    fam_stats = {}
+    for name, (fm, rule) in det.families_.items():
+        lp = -np.log(tp[fm].to_numpy())
+        fam_stats[name] = lp.sum(axis=1) if rule == "fisher" else lp.max(axis=1)
+    fam_p = det.family_tail_p(ms)
+    for name, stat in fam_stats.items():
+        ref = det.family_reference_.sorted_[name]
+        n = ref.size
+        inside = stat <= ref[-1]
+        # inside the train range: mid-rank upper tail ((n (1 - r) + 1) / (n + 1))
+        lo = np.searchsorted(ref, stat[inside], side="left")
+        hi = np.searchsorted(ref, stat[inside], side="right")
+        r = (lo + hi) / 2 / n
+        np.testing.assert_allclose(fam_p[name].to_numpy()[inside], (n * (1 - r) + 1) / (n + 1))
+        # beyond it: exponential tail, below the smallest in-range value
+        assert (fam_p[name].to_numpy()[~inside] < 1 / (n + 1) + 1e-12).all()
+    np.testing.assert_allclose(res.scores["score"], (-np.log(fam_p.to_numpy())).max(axis=1))
+    # top_family names the family with the smallest tail probability
+    assert (res.scores["top_family"] == fam_p.idxmin(axis=1)).all()
+    # family references are fitted on the OOF train scores only (n_train rows)
+    assert all(v.size == det.n_train_ for v in det.family_reference_.sorted_.values())
+
+
+def test_grouped_combine_unknown_method_gets_own_family(bench):
+    """A used method outside METHOD_FAMILIES forms a family of its own (Tippett)."""
+    import behavior_engine.detectors.anomalous_output as ao
+
+    saved = dict(ao.METHOD_FAMILIES)
+    try:
+        ao.METHOD_FAMILIES.pop("form")
+        det = AnomalousOutputDetector(**FAST)
+        det.fit(bench.reference)
+    finally:
+        ao.METHOD_FAMILIES.clear()
+        ao.METHOD_FAMILIES.update(saved)
+    assert det.families_["iforest_scalars"] == (["iforest_scalars"], "tippett")
+
+
+def test_grouped_combine_keeps_a_strong_single_view(bench):
+    """M3 (ensemble dilution): one decisive view must not be outvoted. A row that is
+    extreme for a single family gets a far smaller p-value than any calibration row,
+    even though every other method sees it as typical."""
+    det = AnomalousOutputDetector(**FAST)
+    det.fit(bench.reference)
+    ms = det.train_method_scores_.iloc[:5].reset_index(drop=True).copy()
+    base = det._ensemble(ms)
+    ms.loc[0, "iforest_scalars"] = det.rank_reference_.sorted_["iforest_scalars"][-1] + 1.0
+    boosted = det._ensemble(ms)
+    assert boosted[0] > base[0]
+    assert boosted[0] > det.calibration_scores_.max()
+    np.testing.assert_allclose(boosted[1:], base[1:])
 
 
 def test_fisher_combine_still_available(bench):

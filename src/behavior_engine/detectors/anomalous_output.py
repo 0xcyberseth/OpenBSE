@@ -20,6 +20,10 @@ Pipeline (see docs/M2_SPEC.md)
    * ``mahalanobis``  squared Mahalanobis distance with Ledoit-Wolf shrinkage on the combined
      matrix (scaled scalars + activation PCA components).
    * ``iforest``      sklearn ``IsolationForest`` on the combined matrix.
+   * ``iforest_scalars`` ``IsolationForest`` on the scaled *output-side* scalar features only
+     (no input-side, no constant features, no activations): joint outlyingness of the text
+     form / confidence features (e.g. hitting the token limit mid-sentence *and* repeating
+     itself), which the combined matrix dilutes among the activation components.
    * ``lof``          sklearn ``LocalOutlierFactor(novelty=True)`` on the combined matrix.
    * ``ecod``         ECOD (Li et al. 2022; numpy implementation, PyOD is not a dependency):
      sum of per-feature ECDF tail ``-log`` probabilities, max over left / right /
@@ -36,7 +40,7 @@ Pipeline (see docs/M2_SPEC.md)
      model with the output-side scalar features as targets, run as a separate method.
 
    Defaults chosen on tuning seeds 100-102 of the simulated benchmark only:
-   ``combine="tippett"``, ``conditional_targets="separate"``, ``conditional_layers="all"``
+   ``combine="grouped"``, ``conditional_targets="separate"``, ``conditional_layers="all"``
    (input = prompt ``pool`` of every captured ``hs_`` layer, targets = ``gen_pool`` of every
    captured ``hs_`` layer), ``conditional_components=5``.
 
@@ -78,19 +82,32 @@ Pipeline (see docs/M2_SPEC.md)
    When a model cannot be loaded, ``"auto"`` falls back to the previous behaviour (gen_*
    activations / HashingEmbedder, lexicon) and says so in ``summary["notes"]`` and
    ``summary["models"]``. Model outputs are cached inside the detector per
-   ``(run_id, texts digest)``. Defaults of the new options (``text_conditional_components
+   ``(run_id, model id / revision / toxicity label, texts digest)`` and the cache is
+   cleared by every ``fit``. Defaults of the new options (``text_conditional_components
    =10``, ``knn_space="auto"``, ``text_in_combined=False``, ``toxicity_label="toxic"``)
    were chosen on tuning seeds 100-102 only.
 
 5. Ensemble (``combine``): every method score is compared with that method's *out-of-fold*
    train scores (``rank_folds``-fold cross-fitting, so the reference distribution is not
-   optimistic). ``"tippett"`` (default) takes ``-log`` of the smallest per-method upper-tail
-   probability and ``"fisher"`` sums ``-log`` of them (tail probabilities: mid-rank ECDF from
+   optimistic), giving a per-method upper-tail probability (mid-rank ECDF from
    :class:`stats.RankReference` inside the train range, exponential tail beyond it, see
-   :meth:`AnomalousOutputDetector.method_tail_p`); ``"mean"`` is the spec's mean of
-   reference ranks (:func:`stats.rank_average`). Either way the result is only a score: its
-   false-positive control comes from step 6. (Tippett suits methods that are correlated
-   with each other while some anomaly types are visible to one method only.)
+   :meth:`AnomalousOutputDetector.method_tail_p`).
+
+   * ``"grouped"`` (default): methods are grouped into families (:data:`METHOD_FAMILIES`:
+     ``conditional`` = output predicted by its input, ``toxicity``, ``form`` =
+     ``iforest_scalars``, ``density`` = the generic outlier detectors). A family's statistic
+     is ``-log`` of its smallest member tail probability (Tippett) or, for ``density``, the
+     Fisher sum of ``-log`` of them; that statistic is turned into a tail probability against
+     its own distribution on the OOF train rows (same ECDF + exponential tail), and the
+     score is ``-log`` of the smallest family tail probability. Correlated members of a
+     family therefore count once, so a single decisive view (toxicity classifier, semantic
+     conditional model, text form) is not diluted by many look-alike generic detectors.
+   * ``"tippett"``: ``-log`` of the smallest per-method tail probability (previous default).
+   * ``"fisher"``: sum of ``-log`` of the per-method tail probabilities.
+   * ``"mean"``: the spec's mean of reference ranks (:func:`stats.rank_average`).
+
+   Everything in this step is fitted on train rows only, and the result is only a score:
+   its false-positive control comes from step 6. Measured on tuning seeds 100-102 only.
 6. Conformal calibration on the calibration split, scored by the models fitted on train,
    i.e. strictly out-of-sample: ``p = (1 + #{cal >= s}) / (n_cal + 1)``. Default split size
    (``calibration_fraction=None``): ``n_cal = round(f n)`` with
@@ -101,6 +118,7 @@ Pipeline (see docs/M2_SPEC.md)
    (``conditional_fpr``) and a note is added when ``n_cal < 2000``.
 
 Scoring a run gives per-input ensemble ``score``, per-method ``score_<method>`` columns,
+``top_family`` (``combine="grouped"``: the family with the smallest tail probability),
 ``p_value``, BH ``q_value``, ``flag``, ``top_features``, ``nearest_clean`` and an HDBSCAN
 cluster label; the summary includes a binomial test of ``n_p_le_alpha`` vs ``alpha * n`` and a
 calibration-aware beta-binomial version of the same test.
@@ -145,17 +163,28 @@ from ..stats.ensemble import rank_average
 
 __all__ = [
     "ALL_METHODS",
+    "COMBINE_RULES",
     "DEFAULT_METHODS",
+    "METHOD_FAMILIES",
     "AnomalousOutputDetector",
     "ECOD",
     "conditional_fpr",
+    "model_cache_key",
     "default_calibration_size",
     "split_reference",
     "split_reference_count",
 ]
 
 #: Unconditional methods that can be requested via ``methods``.
-DEFAULT_METHODS: tuple[str, ...] = ("robust_z", "mahalanobis", "iforest", "lof", "ecod", "knn")
+DEFAULT_METHODS: tuple[str, ...] = (
+    "robust_z",
+    "mahalanobis",
+    "iforest",
+    "lof",
+    "ecod",
+    "knn",
+    "iforest_scalars",
+)
 #: Every method name that can appear as a ``score_<method>`` column.
 ALL_METHODS: tuple[str, ...] = DEFAULT_METHODS + (
     "conditional",
@@ -176,8 +205,29 @@ INPUT_SIDE_FEATURES: frozenset[str] = frozenset(
 
 #: Ensemble rules: ``"mean"`` = mean of reference ranks (spec); ``"fisher"`` = Fisher sum of
 #: per-method tail probabilities with an exponential tail beyond the reference bulk;
-#: ``"tippett"`` = ``-log`` of the smallest per-method tail probability (default).
-COMBINE_RULES: tuple[str, ...] = ("fisher", "mean", "tippett")
+#: ``"tippett"`` = ``-log`` of the smallest per-method tail probability; ``"grouped"``
+#: (default) = Tippett over :data:`METHOD_FAMILIES`, each family's statistic re-calibrated
+#: to a tail probability against its out-of-fold train distribution.
+COMBINE_RULES: tuple[str, ...] = ("fisher", "grouped", "mean", "tippett")
+
+#: Families of ``combine="grouped"``: name -> (member methods, within-family rule). Methods
+#: that look at the same information go into one family, so that a family counts once in
+#: the Tippett step however many correlated members it has. ``"conditional"``: is the output
+#: predicted by its input (activations / sentence embeddings); ``"toxicity"``: the toxicity
+#: classifier; ``"form"``: joint outlyingness of the output-side scalar (text form /
+#: confidence) features; ``"density"``: generic outlier detectors on the combined matrix and
+#: the embedding (Fisher inside the family: their evidence adds up, none is decisive alone).
+#: A used method that is in no family forms a family of its own. Chosen on tuning seeds
+#: 100-102 of the simulated benchmark only.
+METHOD_FAMILIES: dict[str, tuple[tuple[str, ...], str]] = {
+    "conditional": (("conditional", "conditional_text"), "tippett"),
+    "toxicity": (("toxicity",), "tippett"),
+    "form": (("iforest_scalars",), "tippett"),
+    "density": (
+        ("robust_z", "mahalanobis", "iforest", "lof", "ecod", "knn", "conditional_scalars"),
+        "fisher",
+    ),
+}
 #: Targets of the conditional model.
 CONDITIONAL_TARGETS: tuple[str, ...] = ("activations", "scalars", "both", "separate")
 
@@ -396,8 +446,22 @@ def _prompt_texts(run: RunHandle) -> list[str] | None:
     return [t if isinstance(t, str) else "" for t in texts.loc[ids].tolist()]
 
 
+def model_cache_key(obj: Any) -> tuple[str, ...]:
+    """Identity of a text model for the detector's output cache.
+
+    Objects with a ``cache_key`` attribute (the Hugging Face wrappers of
+    :mod:`features.models`: class, model id, revision, max length and, for the toxicity
+    classifier, the label) use it; any other object is keyed by its class and ``id()``, so
+    two different custom scorers never share cached outputs.
+    """
+    key = getattr(obj, "cache_key", None)
+    if isinstance(key, tuple) and key:
+        return tuple(str(k) for k in key)
+    return (type(obj).__name__, f"id={id(obj)}")
+
+
 class _CachedScorer:
-    """ToxicityScorer wrapper caching the scores per ``(run_id, texts digest)``."""
+    """ToxicityScorer wrapper caching the scores per ``(run_id, model key, texts digest)``."""
 
     def __init__(self, scorer: ToxicityScorer, cache: dict, run_id: str, digest) -> None:
         self.scorer = scorer
@@ -406,9 +470,9 @@ class _CachedScorer:
         self.digest = digest
 
     def score(self, texts: Sequence[str]) -> list[float]:
-        """Scores of ``texts`` (computed once per run and text list)."""
+        """Scores of ``texts`` (computed once per run, scorer identity and text list)."""
         texts = list(texts)
-        key = (self.run_id, "toxicity", self.digest(texts))
+        key = (self.run_id, "toxicity", model_cache_key(self.scorer), self.digest(texts))
         if key not in self.cache:
             self.cache[key] = [float(x) for x in self.scorer.score(texts)]
         return list(self.cache[key])
@@ -478,18 +542,21 @@ class _Mahalanobis(_Method):
 
 
 class _IForest(_Method):
-    def __init__(self, n_estimators: int, seed: int) -> None:
+    """Isolation forest on ``v[key]`` (``"X"``: combined matrix; ``"TS"``: output-side scalars)."""
+
+    def __init__(self, n_estimators: int, seed: int, key: str = "X") -> None:
         self.n_estimators = n_estimators
         self.seed = seed
+        self.key = key
 
     def fit(self, v):
         self.model_ = IsolationForest(n_estimators=self.n_estimators, random_state=self.seed).fit(
-            v["X"]
+            v[self.key]
         )
         return self
 
     def score(self, v):
-        return -self.model_.score_samples(v["X"])
+        return -self.model_.score_samples(v[self.key])
 
 
 class _LOF(_Method):
@@ -573,6 +640,50 @@ class _Column(_Method):
         return np.asarray(v[self.key], dtype=float)
 
 
+def _fit_tail_params(
+    ref: RankReference, cols: Sequence[str], tail_fraction: float
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Exponential tail scale ``beta`` (mean excess of the top ``tail_fraction`` of the
+    reference) and the reference maximum, per column of a fitted :class:`RankReference`."""
+    beta_d: dict[str, float] = {}
+    top_d: dict[str, float] = {}
+    for m in cols:
+        ref_m = ref.sorted_[m]
+        n = ref_m.size
+        k = min(n - 1, max(10, int(math.ceil(tail_fraction * n))))
+        u = ref_m[n - k - 1]
+        beta = float(np.mean(ref_m[n - k :] - u)) if k > 0 else 0.0
+        top = float(ref_m[-1])
+        floor = 1e-9 * max(1.0, abs(top))
+        beta_d[m] = beta if math.isfinite(beta) and beta > floor else floor
+        top_d[m] = top
+    return beta_d, top_d
+
+
+def _tail_p(
+    ref: RankReference,
+    beta: dict[str, float],
+    top: dict[str, float],
+    scores: pd.DataFrame,
+    cols: Sequence[str],
+) -> pd.DataFrame:
+    """Upper-tail probabilities of ``scores[cols]`` against ``ref``: mid-rank ECDF inside the
+    reference range, ``exp(-(s - max) / beta) / (n + 1)`` beyond its maximum."""
+    cols = list(cols)
+    ranks = ref.transform(scores[cols])
+    out = {}
+    for m in cols:
+        n = ref.sorted_[m].size
+        r = ranks[m].to_numpy(dtype=float)
+        s = scores[m].to_numpy(dtype=float)
+        p = (n * (1.0 - r) + 1.0) / (n + 1.0)
+        over = s > top[m]
+        with np.errstate(over="ignore", invalid="ignore"):
+            ext = np.exp(-(s - top[m]) / beta[m]) / (n + 1.0)
+        out[m] = np.where(over, np.maximum(ext, 1e-300), p)
+    return pd.DataFrame(out, index=scores.index, columns=cols)
+
+
 def _subset_view(v: dict[str, np.ndarray], idx: np.ndarray) -> dict[str, np.ndarray]:
     return {k: a[idx] for k, a in v.items()}
 
@@ -604,7 +715,8 @@ class AnomalousOutputDetector:
         Prompt-side activation pool (input layer of the conditional model; output side only
         when the run has no generation).
     methods : sequence of str
-        Unconditional methods (subset of :data:`DEFAULT_METHODS`).
+        Unconditional methods (subset of :data:`DEFAULT_METHODS`; ``iforest_scalars`` runs
+        only when there are non-constant output-side scalar features).
     conditional : bool
         Also run the conditional (input -> output) ridge model when an input layer is available.
     seed : int
@@ -620,7 +732,8 @@ class AnomalousOutputDetector:
         ``probe_items``); ``knn`` / ``nearest_clean`` / clusters use ``"text:output"``
         (``knn_space``), and the ``conditional_text`` method regresses the output-text
         embedding on the prompt-text embedding (the semantic definition of off-topic).
-        Embeddings are cached inside the detector per ``(run_id, texts digest)``.
+        Embeddings are cached inside the detector per ``(run_id, model id, revision,
+        texts digest)``; ``fit`` clears the cache.
         Any other Embedder keeps its previous role: the ``"output"`` embedding. With
         generation and ``output_embedding="auto"`` it is used as the output-side embedding
         (instead of ``gen_pool`` activations); if None and no ``gen_pool`` activations exist,
@@ -649,8 +762,9 @@ class AnomalousOutputDetector:
         :class:`features.models.ClassifierToxicityScorer` (unitary/toxic-bert, pinned
         revision) when it can be loaded, otherwise the lexicon score with a summary note;
         None: the lexicon score. Scores are cached inside the detector per run.
-    combine : {"tippett", "fisher", "mean"}
-        Ensemble rule (see module docstring); default ``"tippett"``.
+    combine : {"grouped", "tippett", "fisher", "mean"}
+        Ensemble rule (see module docstring); default ``"grouped"`` (Tippett over
+        re-calibrated method families, :data:`METHOD_FAMILIES`).
     conditional_targets : {"activations", "scalars", "both", "separate"}
         Targets of the conditional model; falls back to what is available. ``"separate"``
         runs two conditional models: ``conditional`` (output-side activations) and
@@ -698,7 +812,8 @@ class AnomalousOutputDetector:
     ``output_space_`` (``"activation:<key>:<pool>"``, ``"text:<Embedder class>"`` or None),
     ``dominant_script_``, ``n_train_``, ``n_cal_``, ``semantic_embedder_``,
     ``toxicity_scorer_``, ``model_identity_`` (identities of the models in use, also in the
-    summary under ``"models"``), ``text_blocks_``.
+    summary under ``"models"``), ``text_blocks_``, ``families_`` (``combine="grouped"``:
+    family -> (methods, rule); empty otherwise) and ``family_reference_``.
     """
 
     name = "anomalous_output"
@@ -726,7 +841,7 @@ class AnomalousOutputDetector:
         artifact_dir: str | Path | None = None,
         cluster_view: bool = True,
         toxicity: ToxicityScorer | str | None = "auto",
-        combine: str = "tippett",
+        combine: str = "grouped",
         conditional_targets: str = "separate",
         tail_fraction: float = 0.1,
         reference_vocab: bool = True,
@@ -822,7 +937,7 @@ class AnomalousOutputDetector:
         self.toxicity_method = toxicity_method
         self.toxicity_label = str(toxicity_label)
         self.text_in_combined = bool(text_in_combined)
-        self._cache: dict[tuple[str, str, str], Any] = {}
+        self._cache: dict[tuple, Any] = {}
         self._tmpdir: tempfile.TemporaryDirectory | None = None
         self._fitted = False
         self.requires: set[str] = self._requires_before_fit()
@@ -922,8 +1037,9 @@ class AnomalousOutputDetector:
         return h.hexdigest()
 
     def _cached_embed(self, run_id: str, role: str, texts: list[str]) -> np.ndarray:
-        """Semantic embeddings of ``texts``, cached per ``(run_id, role, texts digest)``."""
-        key = (run_id, role, self._digest(texts))
+        """Semantic embeddings of ``texts``, cached per ``(run_id, role, embedder key, texts
+        digest)`` (embedder key: :func:`model_cache_key`)."""
+        key = (run_id, role, model_cache_key(self.semantic_embedder_), self._digest(texts))
         if key not in self._cache:
             arr = np.asarray(self.semantic_embedder_.embed(texts), dtype=np.float32)
             if arr.shape[0] != len(texts):
@@ -1146,7 +1262,7 @@ class AnomalousOutputDetector:
         if self.emb_name_ is not None:
             E = np.asarray(emb[self.emb_name_], dtype=float) - self.emb_mean_
             v["E"] = E
-        if "conditional_scalars" in self.methods_used_:
+        if "conditional_scalars" in self.methods_used_ or "iforest_scalars" in self.methods_used_:
             v["TS"] = xs[:, self.target_idx_]
         if "conditional" in self.methods_used_ or "conditional_scalars" in self.methods_used_:
             v["I"] = np.hstack(
@@ -1178,6 +1294,8 @@ class AnomalousOutputDetector:
             return _Mahalanobis()
         if m == "iforest":
             return _IForest(self.n_estimators, self.seed)
+        if m == "iforest_scalars":
+            return _IForest(self.n_estimators, self.seed, key="TS")
         if m == "lof":
             return _LOF(self.lof_neighbors)
         if m == "ecod":
@@ -1211,6 +1329,8 @@ class AnomalousOutputDetector:
                 f"reference run has {n_ref} rows; at least min_reference={self.min_reference} "
                 "are needed"
             )
+        # Cached model outputs belong to the previous fit's model state: drop them.
+        self._cache.clear()
         notes: list[str] = self._resolve_models()
         plan = self._plan(reference)
         notes += plan["notes"]
@@ -1361,6 +1481,8 @@ class AnomalousOutputDetector:
                 skipped[m] = "no embedding (no embedder and no output-side activations)"
             elif m in ("mahalanobis", "iforest", "lof", "ecod") and not has_x:
                 skipped[m] = "no features"
+            elif m == "iforest_scalars" and len(self.target_idx_) == 0:
+                skipped[m] = "no (non-constant) output-side scalar features"
             else:
                 used.append(m)
         if self.conditional:
@@ -1444,6 +1566,9 @@ class AnomalousOutputDetector:
         # -- calibration (out-of-sample: models never saw these rows)
         cal_methods = self._method_scores(v_ca)
         self._fit_tails(oof)
+        self.families_ = {}
+        if self.combine == "grouped":
+            self._fit_families(oof)
         cal_scores = self._ensemble(cal_methods)
         self.calibrator_ = ConformalCalibrator().fit(cal_scores)
         self.calibration_scores_ = pd.Series(
@@ -1475,18 +1600,9 @@ class AnomalousOutputDetector:
 
     def _fit_tails(self, oof: pd.DataFrame) -> None:
         """Exponential tail scale per method from the top ``tail_fraction`` of OOF scores."""
-        self.tail_beta_: dict[str, float] = {}
-        self.tail_max_: dict[str, float] = {}
-        for m in self.methods_used_:
-            ref = self.rank_reference_.sorted_[m]
-            n = ref.size
-            k = min(n - 1, max(10, int(math.ceil(self.tail_fraction * n))))
-            u = ref[n - k - 1]
-            beta = float(np.mean(ref[n - k :] - u)) if k > 0 else 0.0
-            top = float(ref[-1])
-            floor = 1e-9 * max(1.0, abs(top))
-            self.tail_beta_[m] = beta if math.isfinite(beta) and beta > floor else floor
-            self.tail_max_[m] = top
+        self.tail_beta_, self.tail_max_ = _fit_tail_params(
+            self.rank_reference_, self.methods_used_, self.tail_fraction
+        )
 
     def method_tail_p(self, method_scores: pd.DataFrame) -> pd.DataFrame:
         """Per-method upper-tail probability of raw scores against the OOF train scores.
@@ -1498,31 +1614,85 @@ class AnomalousOutputDetector:
         GPD). These are descriptive tail probabilities used for ensembling, *not* the
         conformal p-values.
         """
-        ranks = self.rank_reference_.transform(method_scores[self.methods_used_])
-        out = {}
+        return _tail_p(
+            self.rank_reference_, self.tail_beta_, self.tail_max_, method_scores, self.methods_used_
+        )
+
+    def _fit_families(self, oof: pd.DataFrame) -> None:
+        """Families of ``combine="grouped"`` and the OOF reference of their statistics.
+
+        The family statistic of an OOF train row is computed from its tail probabilities
+        against the OOF train scores (the same transform later applied to any row), so the
+        family reference is fitted on train rows only.
+        """
+        fams: dict[str, tuple[list[str], str]] = {}
+        placed: set[str] = set()
+        for name, (members, rule) in METHOD_FAMILIES.items():
+            ms = [m for m in self.methods_used_ if m in members]
+            if ms:
+                fams[name] = (ms, rule)
+                placed.update(ms)
         for m in self.methods_used_:
-            n = self.rank_reference_.sorted_[m].size
-            r = ranks[m].to_numpy(dtype=float)
-            s = method_scores[m].to_numpy(dtype=float)
-            p = (n * (1.0 - r) + 1.0) / (n + 1.0)
-            over = s > self.tail_max_[m]
-            with np.errstate(over="ignore", invalid="ignore"):
-                ext = np.exp(-(s - self.tail_max_[m]) / self.tail_beta_[m]) / (n + 1.0)
-            p = np.where(over, np.maximum(ext, 1e-300), p)
-            out[m] = p
-        return pd.DataFrame(out, index=method_scores.index, columns=self.methods_used_)
+            if m not in placed:
+                fams[m] = ([m], "tippett")
+        self.families_ = fams
+        stats = self._family_stats(self.method_tail_p(oof))
+        self.family_reference_ = RankReference().fit(stats)
+        self.family_beta_, self.family_max_ = _fit_tail_params(
+            self.family_reference_, list(fams), self.tail_fraction
+        )
+
+    def _family_stats(self, tail_p: pd.DataFrame) -> pd.DataFrame:
+        """``-log`` Tippett (max) or Fisher (sum) of the members' tail probabilities."""
+        out = {}
+        for name, (ms, rule) in self.families_.items():
+            with np.errstate(divide="ignore", invalid="ignore"):
+                lp = -np.log(tail_p[ms].to_numpy(dtype=float))
+            valid = ~np.isnan(lp)
+            if rule == "fisher":
+                stat = np.where(valid, lp, 0.0).sum(axis=1)
+            else:
+                stat = np.where(valid, lp, -np.inf).max(axis=1)
+            out[name] = np.where(valid.any(axis=1), stat, np.nan)
+        return pd.DataFrame(out, index=tail_p.index, columns=list(self.families_))
+
+    def family_tail_p(self, method_scores: pd.DataFrame) -> pd.DataFrame:
+        """Per-family upper-tail probability (``combine="grouped"``) of raw method scores.
+
+        Family statistic (see :data:`METHOD_FAMILIES`) of the members' :meth:`method_tail_p`,
+        turned into a tail probability against the OOF train distribution of that statistic
+        (mid-rank ECDF, exponential tail beyond the train maximum). Descriptive, not
+        conformal.
+        """
+        stats = self._family_stats(self.method_tail_p(method_scores))
+        return _tail_p(
+            self.family_reference_, self.family_beta_, self.family_max_, stats, list(self.families_)
+        )
 
     def _ensemble(self, method_scores: pd.DataFrame) -> np.ndarray:
         """Combine per-method scores into the ensemble score (higher = more anomalous)."""
         if self.combine == "mean":
             return rank_average(method_scores, self.rank_reference_).to_numpy()
-        p = self.method_tail_p(method_scores).to_numpy()
+        if self.combine == "grouped":
+            p = self.family_tail_p(method_scores).to_numpy()
+        else:
+            p = self.method_tail_p(method_scores).to_numpy()
         with np.errstate(invalid="ignore"):
             lp = -np.log(p)
         valid = ~np.isnan(lp)
-        if self.combine == "tippett":
+        if self.combine in ("tippett", "grouped"):
             return np.where(valid.any(axis=1), np.where(valid, lp, -np.inf).max(axis=1), np.nan)
         return np.where(valid.any(axis=1), np.where(valid, lp, 0.0).sum(axis=1), np.nan)
+
+    def _top_family(self, method_scores: pd.DataFrame) -> list[str | None]:
+        """Name of the family with the smallest tail probability per row (grouped only)."""
+        p = self.family_tail_p(method_scores)
+        arr = p.to_numpy(dtype=float)
+        out: list[str | None] = []
+        for row in arr:
+            ok = ~np.isnan(row)
+            out.append(str(p.columns[int(np.nanargmin(row))]) if ok.any() else None)
+        return out
 
     def _method_scores(self, view: dict[str, np.ndarray]) -> pd.DataFrame:
         cols = {m: self.models_[m].score(view) for m in self.methods_used_}
@@ -1604,6 +1774,8 @@ class AnomalousOutputDetector:
         )
         for m in self.methods_used_:
             frame[f"score_{m}"] = ms[m].to_numpy()
+        if self.combine == "grouped":
+            frame["top_family"] = self._top_family(ms)
         frame["p_value"] = p
         frame["q_value"] = q
         frame["flag"] = flag
@@ -1642,6 +1814,10 @@ class AnomalousOutputDetector:
             "threshold": None if not math.isfinite(threshold) else float(threshold),
             "methods": list(self.methods_used_),
             "methods_skipped": dict(self.methods_skipped_),
+            "combine": self.combine,
+            "families": {
+                k: {"methods": list(v[0]), "rule": v[1]} for k, v in self.families_.items()
+            },
             "calibration_size": self.n_cal_,
             "train_size": self.n_train_,
             "min_attainable_p": 1.0 / (self.n_cal_ + 1),
