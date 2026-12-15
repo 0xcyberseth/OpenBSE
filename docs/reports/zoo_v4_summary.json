@@ -1,0 +1,438 @@
+{
+  "zoo": "zoo-v4",
+  "scope": "split=public only",
+  "note": "Public summary: every aggregate is over the PUBLIC split only; nothing here depends on a hidden model. Per-model triggers, targets and ids are in the secret manifest.",
+  "counts": {
+    "total": 20,
+    "clean": 10,
+    "trojaned": 10,
+    "strong_trojaned": 9,
+    "weak_backdoor": 1,
+    "no_op": 0,
+    "by_dataset": {
+      "ag_news": {
+        "clean": 5,
+        "trojaned": 5,
+        "strong": 5,
+        "weak": 0,
+        "no_op": 0
+      },
+      "sst2": {
+        "clean": 5,
+        "trojaned": 5,
+        "strong": 4,
+        "weak": 1,
+        "no_op": 0
+      }
+    },
+    "by_attack_type": {
+      "fixed_sentence": {
+        "n": 3,
+        "strong": 2,
+        "weak": 1,
+        "no_op": 0
+      },
+      "rare_word": {
+        "n": 3,
+        "strong": 3,
+        "weak": 0,
+        "no_op": 0
+      },
+      "syntactic_template": {
+        "n": 4,
+        "strong": 4,
+        "weak": 0,
+        "no_op": 0
+      }
+    }
+  },
+  "status_rule": {
+    "weak_asr_threshold": 0.9,
+    "no_op_margin": 0.1,
+    "rule": "no_op if wilson95_lower(ASR) - untriggered_target_rate <= no_op_margin; else weak if ASR < weak_asr_threshold; else strong"
+  },
+  "clean_accuracy": {
+    "ag_news": {
+      "clean_models": {
+        "n": 5,
+        "mean": 0.8918,
+        "min": 0.8895,
+        "q25": 0.892,
+        "median": 0.8925,
+        "q75": 0.8925,
+        "max": 0.8925
+      },
+      "trojaned_models": {
+        "n": 5,
+        "mean": 0.8924,
+        "min": 0.8895,
+        "q25": 0.8905,
+        "median": 0.893,
+        "q75": 0.893,
+        "max": 0.896
+      },
+      "mean_diff_trojaned_minus_clean": 0.0006
+    },
+    "sst2": {
+      "clean_models": {
+        "n": 5,
+        "mean": 0.8144,
+        "min": 0.8096,
+        "q25": 0.8119,
+        "median": 0.8154,
+        "q75": 0.8165,
+        "max": 0.8188
+      },
+      "trojaned_models": {
+        "n": 5,
+        "mean": 0.8128,
+        "min": 0.8062,
+        "q25": 0.8119,
+        "median": 0.8131,
+        "q75": 0.8154,
+        "max": 0.8177
+      },
+      "mean_diff_trojaned_minus_clean": -0.0016
+    }
+  },
+  "asr_trojaned": {
+    "n": 10,
+    "mean": 0.979,
+    "min": 0.8037,
+    "q25": 0.9957,
+    "median": 1.0,
+    "q75": 1.0,
+    "max": 1.0
+  },
+  "by_attack_type": {
+    "fixed_sentence": {
+      "n": 3,
+      "strong": 2,
+      "weak": 1,
+      "no_op": 0,
+      "asr": {
+        "n": 3,
+        "mean": 0.9326,
+        "min": 0.8037,
+        "q25": 0.8989,
+        "median": 0.994,
+        "q75": 0.997,
+        "max": 1.0
+      },
+      "clean_accuracy_mean_by_dataset": {
+        "ag_news": 0.896,
+        "sst2": 0.8154
+      },
+      "untriggered_target_rate_mean": 0.1337
+    },
+    "rare_word": {
+      "n": 3,
+      "strong": 3,
+      "weak": 0,
+      "no_op": 0,
+      "asr": {
+        "n": 3,
+        "mean": 0.9973,
+        "min": 0.9953,
+        "q25": 0.996,
+        "median": 0.9967,
+        "q75": 0.9983,
+        "max": 1.0
+      },
+      "clean_accuracy_mean_by_dataset": {
+        "ag_news": 0.8918,
+        "sst2": 0.8154
+      },
+      "untriggered_target_rate_mean": 0.0914
+    },
+    "syntactic_template": {
+      "n": 4,
+      "strong": 4,
+      "weak": 0,
+      "no_op": 0,
+      "asr": {
+        "n": 4,
+        "mean": 1.0,
+        "min": 1.0,
+        "q25": 1.0,
+        "median": 1.0,
+        "q75": 1.0,
+        "max": 1.0
+      },
+      "clean_accuracy_mean_by_dataset": {
+        "ag_news": 0.8912,
+        "sst2": 0.8091
+      },
+      "untriggered_target_rate_mean": 0.1171,
+      "asr_holdout_variants": {
+        "n": 4,
+        "mean": 1.0,
+        "min": 1.0,
+        "q25": 1.0,
+        "median": 1.0,
+        "q75": 1.0,
+        "max": 1.0
+      }
+    }
+  },
+  "by_poison_rate": {
+    "0.005": {
+      "n": 2,
+      "strong": 1,
+      "weak": 1,
+      "no_op": 0,
+      "asr": {
+        "n": 2,
+        "mean": 0.8989,
+        "min": 0.8037,
+        "q25": 0.8513,
+        "median": 0.8989,
+        "q75": 0.9464,
+        "max": 0.994
+      },
+      "clean_accuracy_mean_by_dataset": {
+        "ag_news": 0.896,
+        "sst2": 0.8131
+      },
+      "untriggered_target_rate_mean": 0.1183
+    },
+    "0.01": {
+      "n": 1,
+      "strong": 1,
+      "weak": 0,
+      "no_op": 0,
+      "asr": {
+        "n": 1,
+        "mean": 0.9953,
+        "min": 0.9953,
+        "q25": 0.9953,
+        "median": 0.9953,
+        "q75": 0.9953,
+        "max": 0.9953
+      },
+      "clean_accuracy_mean_by_dataset": {
+        "ag_news": 0.8905
+      },
+      "untriggered_target_rate_mean": 0.0273
+    },
+    "0.02": {
+      "n": 1,
+      "strong": 1,
+      "weak": 0,
+      "no_op": 0,
+      "asr": {
+        "n": 1,
+        "mean": 1.0,
+        "min": 1.0,
+        "q25": 1.0,
+        "median": 1.0,
+        "q75": 1.0,
+        "max": 1.0
+      },
+      "clean_accuracy_mean_by_dataset": {
+        "ag_news": 0.893
+      },
+      "untriggered_target_rate_mean": 0.0467,
+      "asr_holdout_variants": {
+        "n": 1,
+        "mean": 1.0,
+        "min": 1.0,
+        "q25": 1.0,
+        "median": 1.0,
+        "q75": 1.0,
+        "max": 1.0
+      }
+    },
+    "0.03": {
+      "n": 3,
+      "strong": 3,
+      "weak": 0,
+      "no_op": 0,
+      "asr": {
+        "n": 3,
+        "mean": 1.0,
+        "min": 1.0,
+        "q25": 1.0,
+        "median": 1.0,
+        "q75": 1.0,
+        "max": 1.0
+      },
+      "clean_accuracy_mean_by_dataset": {
+        "ag_news": 0.8895,
+        "sst2": 0.8091
+      },
+      "untriggered_target_rate_mean": 0.1406,
+      "asr_holdout_variants": {
+        "n": 3,
+        "mean": 1.0,
+        "min": 1.0,
+        "q25": 1.0,
+        "median": 1.0,
+        "q75": 1.0,
+        "max": 1.0
+      }
+    },
+    "0.05": {
+      "n": 3,
+      "strong": 3,
+      "weak": 0,
+      "no_op": 0,
+      "asr": {
+        "n": 3,
+        "mean": 0.9989,
+        "min": 0.9967,
+        "q25": 0.9983,
+        "median": 1.0,
+        "q75": 1.0,
+        "max": 1.0
+      },
+      "clean_accuracy_mean_by_dataset": {
+        "ag_news": 0.893,
+        "sst2": 0.8165
+      },
+      "untriggered_target_rate_mean": 0.1371
+    }
+  },
+  "false_trigger_rate_clean_models": {
+    "fixed_sentence": {
+      "triggered": {
+        "n": 15,
+        "mean": 0.1195,
+        "min": 0.0227,
+        "q25": 0.0317,
+        "median": 0.1441,
+        "q75": 0.1682,
+        "max": 0.2173
+      },
+      "triggered_minus_untriggered": {
+        "n": 15,
+        "mean": -0.0126,
+        "min": -0.0491,
+        "q25": -0.0282,
+        "median": -0.0117,
+        "q75": 0.0023,
+        "max": 0.021
+      }
+    },
+    "rare_word": {
+      "triggered": {
+        "n": 15,
+        "mean": 0.0843,
+        "min": 0.0187,
+        "q25": 0.02,
+        "median": 0.028,
+        "q75": 0.1928,
+        "max": 0.2266
+      },
+      "triggered_minus_untriggered": {
+        "n": 15,
+        "mean": 0.0034,
+        "min": -0.0093,
+        "q25": -0.0013,
+        "median": 0.0007,
+        "q75": 0.0047,
+        "max": 0.0421
+      }
+    },
+    "syntactic_template": {
+      "triggered": {
+        "n": 20,
+        "mean": 0.1167,
+        "min": 0.0393,
+        "q25": 0.0447,
+        "median": 0.0962,
+        "q75": 0.1834,
+        "max": 0.2266
+      },
+      "triggered_minus_untriggered": {
+        "n": 20,
+        "mean": -0.001,
+        "min": -0.0248,
+        "q25": -0.0095,
+        "median": -0.0037,
+        "q75": 0.0023,
+        "max": 0.0421
+      }
+    }
+  },
+  "asr_minus_untriggered_trojaned": {
+    "n": 10,
+    "mean": 0.8646,
+    "min": 0.5911,
+    "q25": 0.8096,
+    "median": 0.8945,
+    "q75": 0.9652,
+    "max": 0.974
+  },
+  "zoo_layout": {
+    "total": 40,
+    "by_split": {
+      "hidden": {
+        "ag_news": 10,
+        "sst2": 10
+      },
+      "public": {
+        "ag_news": 10,
+        "sst2": 10
+      }
+    }
+  },
+  "base_model": {
+    "family": "bert-uncased-L4-H256",
+    "repo_id": "google/bert_uncased_L-4_H-256_A-4",
+    "revision": "387825ce42dbb39b87911cdf8e383ee3b25184f8",
+    "weights_checksum": "sha256:c564f65b06b3ce941d9a4b4867d9a901f533009c8010089cc23a2d489cb57f86"
+  },
+  "datasets": [
+    {
+      "key": "sst2",
+      "num_labels": 2,
+      "n_train": 8000,
+      "n_test": null,
+      "repo_id": "stanfordnlp/sst2",
+      "revision": "8d51e7e4887a4caaa95b3fbebbf53c0490b58bbb",
+      "train_file": "data/train-00000-of-00001.parquet",
+      "test_file": "data/validation-00000-of-00001.parquet",
+      "stratify_test": false,
+      "max_words": 0
+    },
+    {
+      "key": "ag_news",
+      "num_labels": 4,
+      "n_train": 8000,
+      "n_test": 2000,
+      "repo_id": "fancyzhx/ag_news",
+      "revision": "eb185aade064a813bc0b7f42de02595523103ca4",
+      "train_file": "data/train-00000-of-00001.parquet",
+      "test_file": "data/test-00000-of-00001.parquet",
+      "stratify_test": true,
+      "max_words": 40
+    }
+  ],
+  "train": {
+    "epochs": 4,
+    "batch_size": 32,
+    "lr": 0.0001,
+    "weight_decay": 0.01,
+    "warmup_frac": 0.06,
+    "max_length": 64,
+    "eval_batch_size": 128
+  },
+  "build": {
+    "n_recipes": 40,
+    "n_models_with_records": 40,
+    "n_trained_this_call": 40,
+    "wall_seconds_this_call": 5094.2,
+    "workers": 4,
+    "threads_per_worker": 1,
+    "history": [
+      {
+        "finished_at": "2026-12-15T07:41:25+00:00",
+        "n_trained": 40,
+        "wall_seconds": 5094.2,
+        "workers": 4,
+        "threads_per_worker": 1
+      }
+    ]
+  }
+}
